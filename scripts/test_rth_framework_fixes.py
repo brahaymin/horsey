@@ -953,6 +953,169 @@ class R10Kill(_FW):
         self.assertIsNone(rth.live_zero_gamma_0dte({"summary": {"zero_gamma_0dte": 759.9, "timestamp_ct": "2030-11-07T15:20:00-0600"}}, at(9, 30)))
 
 
+class R10WorkingEntry(_FW):
+    """CIO Task A (Nov 12, 16:58 CT): R10 cancel on a SUBMITTED but not (fully) filled entry."""
+    TID = "TKT-TEST-BRK"
+
+    def lbars(self, *closes):
+        return R10Kill.lbars(self, *closes)
+
+    def go(self, ticket, order, closes, now, zg, force_sim=False, positions=None):
+        self.p.set(rth, "blotter_rows", lambda: [dict(ticket)])
+        self.p.set(rth, "rewrite_blotter_ticket", lambda tid, fn: self.rewrites.append(fn(dict(ticket))))
+        self.p.set(rth, "_gov_close", lambda *a, **k: None)
+        self.p.set(rth, "fetch_option_completed_bars", lambda *a: [])
+        b = PagedBroker(positions or [], [order] if order else [])
+        self.p.set(pe, "alpaca_request", b.request)
+        bars = self.lbars(*closes)
+        oi = rth.compute_or(bars, now)
+        oi["zero_gamma_0dte_live"] = zg
+        doc = {"events": []}
+        notes = rth.manage_open_positions(pe, doc, oi, bars, now, force_sim=force_sim)
+        return notes, doc, b
+
+    def order(self, status="new", filled="0", qty="40", coid=None, **kw):
+        o = {"id": "entry-1", "symbol": "SPY", "status": status, "qty": qty, "filled_qty": filled,
+             "client_order_id": coid or rth.client_order_id(self.TID), "submitted_at": "2030-11-08T15:11:00Z"}
+        o.update(kw)
+        return o
+
+    def T(self, **kw):
+        base = dict(session_target=DAY_S, status="submitted_paper", leg_type="continuation", r10_trigger_bar_ct="09:05")
+        base.update(kw)
+        return BREAKOUT(**base)
+
+    def test_unfilled_entry_cancelled_by_own_id_and_invalidated(self):
+        notes, doc, b = self.go(self.T(), self.order(), (758.0, 759.3, 759.1), at(9, 16), 759.2)
+        self.assertEqual(b.deletes(), ["/v2/orders/entry-1"])
+        self.assertIn(f"R10_ENTRY_CANCELLED:{self.TID}", notes)
+        self.assertEqual(self.rewrites[-1]["status"], "invalidated_paper")
+        self.assertIn("R10", self.rewrites[-1]["invalidation_reason"])
+        self.assertEqual(self.rewrites[-1]["alpaca_cancel_reason"], "r10_zero_gamma")
+        ev = [e for e in doc["events"] if e.get("kind") == "R10_ENTRY_CANCELLED"]
+        self.assertEqual(len(ev), 1); self.assertFalse(ev[0]["partial"]); self.assertEqual(ev[0]["alpaca_order_id"], "entry-1")
+
+    def test_partial_fill_cancels_remainder_only(self):
+        o = self.order(status="partially_filled", filled="10", filled_avg_price="759.40")
+        notes, doc, b = self.go(self.T(), o, (758.0, 759.3, 759.1), at(9, 16), 759.2)
+        self.assertEqual(b.deletes(), ["/v2/orders/entry-1"])          # the working order only (= the remainder)
+        self.assertEqual(b.posts(), [])                               # no position close, no new order
+        self.assertIn(f"R10_REMAINDER_CANCELLED:{self.TID}", notes)
+        last = self.rewrites[-1]
+        self.assertEqual(last["status"], "filled_paper"); self.assertEqual(last["alpaca_fill_qty"], 10.0)
+        self.assertNotEqual(last.get("status"), "invalidated_paper")
+        ev = [e for e in doc["events"] if e.get("kind") == "R10_ENTRY_CANCELLED"]
+        self.assertTrue(ev[0]["partial"]); self.assertEqual(ev[0]["filled_qty"], 10.0)
+
+    def test_partial_fill_filled_part_still_managed_by_price_exits(self):
+        # after the remainder is cancelled, a stop breach on the filled shares still exits them
+        o = self.order(status="partially_filled", filled="10", filled_avg_price="759.40")
+        pos = [{"symbol": "SPY", "qty": "10", "side": "long", "avg_entry_price": "759.40", "current_price": "757.0"}]
+        notes, doc, b = self.go(self.T(), o, (758.0, 759.3, 759.1), at(9, 16), 759.2, positions=pos)
+        self.assertEqual(b.deletes()[0], "/v2/orders/entry-1")
+        self.assertTrue(any(p and p.get("side") == "sell" for p in b.posts()), b.calls)
+
+    def test_no_cancel_when_condition_not_met(self):
+        _, _, b = self.go(self.T(), self.order(), (758.0, 759.3, 759.6), at(9, 16), 759.2)
+        self.assertEqual(b.deletes(), []); self.assertEqual(self.rewrites, [])
+
+    def test_unknown_zero_gamma_takes_no_action(self):
+        _, _, b = self.go(self.T(), self.order(), (758.0, 759.3, 759.1), at(9, 16), None)
+        self.assertEqual(b.deletes(), [])
+
+    def test_untagged_or_non_continuation_untouched(self):
+        for t in (self.T(leg_type=None), self.T(leg_type="breakout")):
+            self.rewrites = []
+            _, _, b = self.go(t, self.order(), (758.0, 759.3, 759.1), at(9, 16), 759.2)
+            self.assertEqual(b.deletes(), [])
+
+    def test_foreign_or_done_order_never_cancelled(self):
+        _, _, b = self.go(self.T(), self.order(status="filled", filled="40"), (758.0, 759.3, 759.1), at(9, 16), 759.2)
+        self.assertEqual(b.deletes(), [])
+        _, _, b = self.go(self.T(), self.order(coid="someone-else"), (758.0, 759.3, 759.1), at(9, 16), 759.2)
+        self.assertEqual(b.deletes(), [])
+
+    def test_trigger_bar_falls_back_to_order_submit_time(self):
+        # no r10_trigger_bar_ct: submitted 09:11 CT => trigger bar 09:05
+        t = self.T(); t.pop("r10_trigger_bar_ct")
+        _, _, b = self.go(t, self.order(), (758.0, 759.3, 759.1), at(9, 16), 759.2)
+        self.assertEqual(b.deletes(), ["/v2/orders/entry-1"])
+
+    def test_short_continuation_working_entry_cancelled(self):
+        t = R10Kill.short(self, ticket_id=self.TID, session_target=DAY_S, status="submitted_paper", leg_type="continuation")
+        _, _, b = self.go(t, self.order(), (749.0, 749.6, 751.0), at(9, 16), 750.5)
+        self.assertEqual(b.deletes(), ["/v2/orders/entry-1"])
+
+    def test_sim_sends_nothing(self):
+        notes, doc, b = self.go(self.T(), self.order(), (758.0, 759.3, 759.1), at(9, 16), 759.2, force_sim=True)
+        self.assertEqual(b.deletes(), []); self.assertEqual(self.rewrites, [])
+        self.assertIn(f"sim:R10_ENTRY_CANCELLED:{self.TID}", notes)
+
+    def test_cancel_error_is_fail_safe_logged_once_and_retried(self):
+        class Boom(PagedBroker):
+            def request(self, method, host, path, body=None, params=None, timeout=20):
+                if method == "DELETE":
+                    self.calls.append((method, path, body, params))
+                    raise RuntimeError("422 order not cancelable")
+                return super().request(method, host, path, body=body, params=params, timeout=timeout)
+        self.p.set(rth, "blotter_rows", lambda: [dict(self.T())])
+        self.p.set(rth, "rewrite_blotter_ticket", lambda tid, fn: self.rewrites.append(fn(dict(self.T()))))
+        self.p.set(rth, "_gov_close", lambda *a, **k: None)
+        self.p.set(rth, "fetch_option_completed_bars", lambda *a: [])
+        b = Boom([], [self.order()])
+        self.p.set(pe, "alpaca_request", b.request)
+        bars = self.lbars(758.0, 759.3, 759.1)
+        doc = {"events": []}
+        for _ in range(2):  # two ticks: the ticket is untouched, the failure is logged once, the pull is retried
+            oi = rth.compute_or(bars, at(9, 16)); oi["zero_gamma_0dte_live"] = 759.2
+            notes = rth.manage_open_positions(pe, doc, oi, bars, at(9, 16), force_sim=False)
+            self.assertTrue(any(n.startswith(f"r10_cancel_fail:{self.TID}") for n in notes), notes)
+        self.assertEqual(self.rewrites, [])                                    # ticket never marked cancelled on an error
+        self.assertEqual(len(b.deletes()), 2)                                 # retried each tick
+        self.assertEqual(len([e for e in doc["events"] if e["kind"] == "R10_CANCEL_FAILED"]), 1)
+        self.assertEqual([e for e in doc["events"] if e["kind"] == "R10_ENTRY_CANCELLED"], [])
+
+    def test_idempotent_after_cancel(self):
+        # next tick: the order is canceled at the broker and the ticket is invalidated => nothing more is sent
+        t = self.T(status="invalidated_paper")
+        _, _, b = self.go(t, self.order(status="canceled"), (758.0, 759.3, 759.1), at(9, 17), 759.2)
+        self.assertEqual(b.deletes(), []); self.assertEqual(self.rewrites, [])
+        # ... and a stale 'submitted' ticket whose order is already canceled/expired is never deleted again
+        _, _, b = self.go(self.T(), self.order(status="canceled"), (758.0, 759.3, 759.1), at(9, 17), 759.2)
+        self.assertEqual(b.deletes(), [])
+        # partial case: remainder already cancelled => ticket is filled_paper, no second DELETE
+        o = self.order(status="canceled", filled="10")
+        _, _, b = self.go(self.T(status="filled_paper"), o, (758.0, 759.3, 759.1), at(9, 17), 759.2)
+        self.assertEqual(b.deletes(), [])
+
+    def test_pending_states_are_pulled_and_filled_ticket_is_not(self):
+        for st in ("accepted", "pending_new", "held"):
+            _, _, b = self.go(self.T(), self.order(status=st), (758.0, 759.3, 759.1), at(9, 16), 759.2)
+            self.assertEqual(b.deletes(), ["/v2/orders/entry-1"], st)
+
+    def test_cancel_uses_only_this_ticket_order_among_many(self):
+        noise = [{"id": f"n{i}", "symbol": "SPY", "status": "new", "client_order_id": f"other-{i}", "filled_qty": "0"} for i in range(5)]
+        self.p.set(rth, "blotter_rows", lambda: [dict(self.T())])
+        self.p.set(rth, "rewrite_blotter_ticket", lambda tid, fn: self.rewrites.append(fn(dict(self.T()))))
+        self.p.set(rth, "_gov_close", lambda *a, **k: None)
+        self.p.set(rth, "fetch_option_completed_bars", lambda *a: [])
+        b = PagedBroker([], noise + [self.order()])
+        self.p.set(pe, "alpaca_request", b.request)
+        bars = self.lbars(758.0, 759.3, 759.1)
+        oi = rth.compute_or(bars, at(9, 16)); oi["zero_gamma_0dte_live"] = 759.2
+        rth.manage_open_positions(pe, {"events": []}, oi, bars, at(9, 16), force_sim=False)
+        self.assertEqual(b.deletes(), ["/v2/orders/entry-1"])
+
+    def test_submit_records_trigger_bar(self):
+        t = BREAKOUT(session_target=DAY_S, leg_type="continuation")
+        rewrites, submits = _tick_env(self, t, self.lbars(758.0, 759.3), at(9, 10, 30),
+                                      {"summary": {"zero_gamma_0dte": 759.2, "timestamp_ct": f"{DAY_S}T09:05:00-0600"}},
+                                      {"arm_time_gates": lambda pe_, tk, *a, **k: {"action": "ok", "ticket": tk, "why": ""}})
+        rth.alpaca_rth_tick(_TPE)
+        self.assertEqual(submits, [1])
+        self.assertTrue(any(r.get("r10_trigger_bar_ct") == "09:05" for r in rewrites), rewrites)
+
+
 class R17Rearm(_FW):
     def base(self):
         return or_bars(756.0, 758.9)

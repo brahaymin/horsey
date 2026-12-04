@@ -1932,6 +1932,96 @@ ACTIVE_STATUSES = {"submitted_paper", "filled_paper"}
 OPEN_ENTRY_STATES = {"new", "accepted", "pending_new", "accepted_for_bidding", "held", "pending_replace", "replaced"}
 
 
+def _r10_fallback_trigger_bar(order: dict) -> Optional[str]:
+    """Start (HH:MM CT) of the completed 5m bar whose close fired a submitted entry: the last
+    bar that had completed when the order was submitted. Used only when the ticket never recorded
+    r10_trigger_bar_ct; None when the submit time is unknown."""
+    ts = (order or {}).get("submitted_at") or (order or {}).get("created_at")
+    if not ts:
+        return None
+    try:
+        st = parse_bar_ts(ts).astimezone(CT)
+    except Exception:
+        return None
+    minute = (st.minute // 5) * 5
+    start = st.replace(minute=minute, second=0, microsecond=0) - timedelta(minutes=5)
+    return start.strftime("%H:%M")
+
+
+def r10_pull_working_entry(pe, events_doc: dict, ticket: dict, entry_order: Optional[dict], bars_5m: List[dict],
+                           or_info: dict, now: datetime, force_sim: bool, notes: List[str]) -> str:
+    """R10 tightening (CEO-approved, Dec 2026): when the zero-gamma cross cancels a continuation leg
+    (r10_continuation_kill == "cancel"), also pull that ticket's own submitted-but-unfilled entry, or the
+    unfilled remainder of a partially filled one. That order only, by id, never cancel-all, never a
+    foreign order, never a position. Filled shares stay under normal stop management.
+    Returns "invalidated" (nothing filled; caller stops managing the ticket), "partial" (remainder
+    cancelled, filled part stays managed), or "" (no action, or the cancel failed and is retried next tick).
+    Idempotent: once the ticket leaves submitted_paper / the order leaves its working state nothing repeats.
+    Fail-safe: any error leaves the ticket and the order untouched and is logged once."""
+    tid = ticket.get("ticket_id")
+    try:
+        if not tid or ticket.get("status") != "submitted_paper" or not entry_order or not entry_order.get("id"):
+            return ""
+        if entry_order.get("client_order_id") != client_order_id(tid):
+            return ""
+        ostatus = entry_order.get("status")
+        filled = float(entry_order.get("filled_qty") or 0)
+        if not ((ostatus in OPEN_ENTRY_STATES and filled == 0) or (ostatus == "partially_filled" and filled > 0)):
+            return ""
+        if _tag(ticket, "leg_type") != "continuation":
+            return ""
+        t_eff = ticket
+        if not (ticket.get("r10_trigger_bar_ct") or ticket.get("r17_blocked_bar_ct")):
+            fb = _r10_fallback_trigger_bar(entry_order)
+            if fb:
+                t_eff = {**ticket, "r10_trigger_bar_ct": fb}
+        rules = parse_ticket_rules(ticket)
+        verdict, why = r10_continuation_kill(t_eff, rules, bars_5m, now, (or_info or {}).get("zero_gamma_0dte_live"))
+        if verdict != "cancel":
+            return ""
+        partial = ostatus == "partially_filled"
+        sym = entry_order.get("symbol") or ""
+        oid = entry_order["id"]
+        kind_note = "R10_REMAINDER_CANCELLED" if partial else "R10_ENTRY_CANCELLED"
+        if force_sim:
+            append_event(events_doc, "R10_ENTRY_CANCELLED", tid, f"[SIM] Working entry would be pulled (R10): {sym}",
+                         why, "warn", sym)
+            notes.append(f"sim:R10_ENTRY_CANCELLED:{tid}")
+            return ""
+        try:
+            pe.alpaca_request("DELETE", pe.ALPACA_PAPER_HOST, f"/v2/orders/{oid}")
+        except Exception as e:
+            _log_once(events_doc, "R10_CANCEL_FAILED", tid, f"R10 entry pull failed, will retry: {tid}",
+                      f"{str(e)[:160]}", sym)
+            notes.append(f"r10_cancel_fail:{tid}:{str(e)[:80]}")
+            return ""
+        qty_txt = f"{int(filled) if filled == int(filled) else filled} filled" if partial else "nothing filled"
+        append_event(events_doc, "R10_ENTRY_CANCELLED", tid,
+                     (f"R10: unfilled remainder of the entry cancelled: {sym}" if partial
+                      else f"R10: unfilled entry cancelled: {sym}"),
+                     f"{why} ({qty_txt}; this entry order only)", "warn", sym,
+                     extra={"alpaca_order_id": oid, "partial": partial, "filled_qty": filled,
+                            "reason_code": "r10_zero_gamma"})
+        if partial:
+            rewrite_blotter_ticket(tid, lambda t: {**t, "status": "filled_paper", "alpaca_fill_qty": filled,
+                                                   "alpaca_fill_price": entry_order.get("filled_avg_price") or t.get("alpaca_fill_price"),
+                                                   "alpaca_filled_ct": t.get("alpaca_filled_ct") or _iso_ct(now),
+                                                   "alpaca_cancel_reason": "r10_zero_gamma",
+                                                   "alpaca_cancelled_ct": _iso_ct()})
+            notes.append(f"{kind_note}:{tid}")
+            return "partial"
+        rewrite_blotter_ticket(tid, lambda t: {**t, "status": "invalidated_paper",
+                                               "invalidation_reason": f"R10: {why}", "invalidated_ct": _iso_ct(),
+                                               "alpaca_cancel_reason": "r10_zero_gamma",
+                                               "alpaca_cancelled_ct": _iso_ct()})
+        notes.append(f"{kind_note}:{tid}")
+        return "invalidated"
+    except Exception as e:  # never let the pull break position management
+        notes.append(f"r10_pull_error:{tid}:{str(e)[:80]}")
+        return ""
+
+
+
 def manage_open_positions(pe, events_doc: dict, or_info: dict, bars_5m: List[dict], now: datetime, force_sim: bool) -> List[str]:
     """Manage filled paper positions for blotter tickets. Rules come from each ticket
     (parse_ticket_rules). Returns action notes."""
@@ -2010,6 +2100,13 @@ def manage_open_positions(pe, events_doc: dict, or_info: dict, bars_5m: List[dic
                                                    "alpaca_partial_fill_qty": entry_order.get("filled_qty")})
             ticket = {**ticket, "alpaca_filled_ct": first_ct, "alpaca_partial_fill_qty": entry_order.get("filled_qty")}
             notes.append(f"partial_fill:{tid}")
+
+        # R10 (Dec 2026): a zero-gamma cross that cancels a continuation leg also pulls its working entry.
+        _r10 = r10_pull_working_entry(pe, events_doc, ticket, entry_order, bars_5m, or_info, now, force_sim, notes)
+        if _r10 == "invalidated":
+            continue
+        if _r10 == "partial":
+            ticket = {**ticket, "status": "filled_paper"}
 
         # 14:30 CT: cancel an entry order that is still completely unfilled (that order only,
         # by id; never cancel-all). Partially/fully filled entries and positions are left alone.
@@ -2839,6 +2936,11 @@ def alpaca_rth_tick(pe, force_sim: bool = False, push_if_changed: bool = False,
                 rewrite_blotter_ticket(tid, lambda t, _n=_new: {**t, **{k: _n[k] for k in _n if k.startswith("staged_") or k in (
                     "entry", "stop", "target1", "target2", "quantity", "actual_dollar_risk", "oco_bracket",
                     "arm_reprice", "size_factor", "size_factor_vs_base", "size_reasons", "gex45_check")}})
+            if (not force_sim and _tag(ticket, "leg_type") == "continuation" and not ticket.get("r10_trigger_bar_ct")
+                    and meta.get("trigger_bar_ct")):
+                # R10: remember the bar that fired the entry, so a later zero-gamma cross can pull the working order
+                rewrite_blotter_ticket(tid, lambda t, _c=meta["trigger_bar_ct"]: {**t, "r10_trigger_bar_ct": _c})
+                ticket = {**ticket, "r10_trigger_bar_ct": meta["trigger_bar_ct"]}
             sub = submit_ticket(pe, ticket, reason, or_info, events_doc, force_sim=force_sim)
             changed = True
             result["actions"].append({"submit": sub, "reason": reason, "meta": meta})
