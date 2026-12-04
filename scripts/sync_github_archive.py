@@ -141,6 +141,160 @@ def safe_get(d, *keys, default=None):
     return cur
 
 
+GEX_UNAVAILABLE_CAVEAT = "GEX unavailable"
+
+
+def rounded_net_gex(scope):
+    v = safe_get(scope or {}, "totals", "net_gex")
+    return round(v, 2) if isinstance(v, (int, float)) else None
+
+
+def gex_parts(snap):
+    """Pull GEX scopes from a monitor snapshot without raising if they are missing.
+
+    Returns (og, scopes, s_next, s_45d, s_opex, s_all, caveat). caveat is the
+    plain-English string "GEX unavailable" when scopes or net GEX totals are
+    missing; otherwise None.
+    """
+    og = snap.get("options_gex") if isinstance(snap, dict) else None
+    if not isinstance(og, dict):
+        og = {}
+    scopes = og.get("scopes") if isinstance(og.get("scopes"), dict) else {}
+
+    def _scope(name):
+        s = scopes.get(name)
+        return s if isinstance(s, dict) else {}
+
+    s_next = _scope("next_session")
+    s_45d = _scope("upcoming_45d")
+    s_opex = _scope("monthly_opex")
+    s_all = _scope("upcoming_all")
+    have = all(
+        isinstance(rounded_net_gex(s), (int, float))
+        for s in (s_next, s_45d, s_opex, s_all)
+    )
+    caveat = None if (og.get("status") == "ok" and have) else GEX_UNAVAILABLE_CAVEAT
+    return og, scopes, s_next, s_45d, s_opex, s_all, caveat
+
+
+def build_archive_records(snap, ts_ct, gen_utc_str, run_tag, date_str=None):
+    """Build the flat summary row and compact snapshot JSON.
+
+    When options_gex or its scopes are missing, still return a quotes-only
+    payload with a visible "GEX unavailable" caveat. Never raises KeyError
+    on a missing scopes block.
+    """
+    spy = snap.get("spy") or {}
+    og, scopes, s_next, s_45d, s_opex, s_all, caveat = gex_parts(snap)
+    assets = snap.get("assets") or {}
+    futs = snap.get("futures") or {}
+
+    def top_wall(arr):
+        return arr[0]["strike"] if arr else None
+
+    spy_live = spy.get("close") if spy.get("live") else None
+    spy_close = spy.get("regular_close", spy.get("close"))
+    cboe_cur = spy_live or safe_get(spy, "cboe_quote", "data", "current_price") or og.get("gex_spot") or spy_close
+    sma200 = safe_get(spy, "sma", "200", "value")
+    sma200_d = safe_get(spy, "sma", "200", "distance_dollars")
+    sma200_p = safe_get(spy, "sma", "200", "distance_pct")
+
+    flat_row = {
+        "timestamp_ct": ts_ct,
+        "timestamp_utc": gen_utc_str,
+        "session_date": snap.get("requested_completed_session") or date_str,
+        "run_tag": run_tag,
+        "spy_price": cboe_cur,
+        "spy_regular_close": spy_close,
+        "spy_1d_pct": rnd(safe_get(spy, "returns_pct", "1"), 4),
+        "spy_volume": spy.get("volume"),
+        "spy_rel_vol_20d": rnd(spy.get("volume_vs_prior_20")),
+        "spy_sma_200": sma200,
+        "spy_sma_200_dist_dollars": round(sma200_d, 4) if sma200_d is not None else None,
+        "spy_sma_200_dist_pct": round(sma200_p, 4) if sma200_p is not None else None,
+        "spy_sma_20": safe_get(spy, "sma", "20", "value"),
+        "spy_sma_50": safe_get(spy, "sma", "50", "value"),
+        "gex_spot_ref": og.get("gex_spot"),
+        "net_gex_0dte_dollars": rounded_net_gex(s_next),
+        "net_gex_45d_dollars": rounded_net_gex(s_45d),
+        "net_gex_opex_dollars": rounded_net_gex(s_opex),
+        "net_gex_all_dollars": rounded_net_gex(s_all),
+        "call_wall_0dte": top_wall(s_next.get("call_walls_by_gex", [])),
+        "put_wall_0dte": top_wall(s_next.get("put_walls_by_gex", [])),
+        "call_wall_45d": top_wall(s_45d.get("call_walls_by_gex", [])),
+        "put_wall_45d": top_wall(s_45d.get("put_walls_by_gex", [])),
+        "zero_gamma_0dte": safe_get(s_next, "zero_gamma_repriced_model", "zero_gamma_level"),
+        "zero_gamma_45d": safe_get(s_45d, "zero_gamma_repriced_model", "zero_gamma_level"),
+        "node_735_0dte_net_gex": rnd(safe_get(s_next, "node_735", "net_gex"), 2),
+        "node_735_0dte_call_oi": safe_get(s_next, "node_735", "call_oi"),
+        "node_735_0dte_put_oi": safe_get(s_next, "node_735", "put_oi"),
+        "node_735_0dte_call_vol": safe_get(s_next, "node_735", "call_volume"),
+        "node_735_0dte_put_vol": safe_get(s_next, "node_735", "put_volume"),
+        "node_735_45d_net_gex": rnd(safe_get(s_45d, "node_735", "net_gex"), 2),
+        "vix": safe_get(assets, "^VIX", "close"),
+        "vix_1d_pct": rnd(safe_get(assets, "^VIX", "returns_pct", "1"), 4),
+        "vix9d": safe_get(assets, "^VIX9D", "close"),
+        "vix3m": safe_get(assets, "^VIX3M", "close"),
+        "vvix": safe_get(assets, "^VVIX", "close"),
+        "nvda_1d_pct": rnd(safe_get(assets, "NVDA", "returns_pct", "1"), 4),
+        "sox_1d_pct": rnd(safe_get(assets, "^SOX", "returns_pct", "1"), 4),
+        "smh_1d_pct": rnd(safe_get(assets, "SMH", "returns_pct", "1"), 4),
+        "bkx_1d_pct": rnd(safe_get(assets, "^BKX", "returns_pct", "1"), 4),
+        "kbwb_1d_pct": rnd(safe_get(assets, "KBWB", "returns_pct", "1"), 4),
+        "live_quote_session": snap.get("live_quote_session"),
+        "es_quote": safe_get(futs, "ES=F", "quote", "price"),
+        "nq_quote": safe_get(futs, "NQ=F", "quote", "price"),
+    }
+
+    compact_scopes = {}
+    for sk, sv in scopes.items():
+        if not isinstance(sv, dict):
+            continue
+        compact_scopes[sk] = {
+            "expirations": sv.get("expirations"),
+            "totals": sv.get("totals"),
+            "call_walls_by_gex": sv.get("call_walls_by_gex", [])[:5],
+            "put_walls_by_gex": sv.get("put_walls_by_gex", [])[:5],
+            "node_735": sv.get("node_735"),
+            "zero_gamma_repriced_model": sv.get("zero_gamma_repriced_model"),
+            "strikes_700_810": [
+                {
+                    "strike": r["strike"],
+                    "net_gex": round(r["net_gex"], 2),
+                    "call_gex": round(r["call_gex"], 2),
+                    "put_gex": round(r["put_gex"], 2),
+                    "call_oi": r["call_oi"],
+                    "put_oi": r["put_oi"],
+                    "call_vol": r["call_volume"],
+                    "put_vol": r["put_volume"],
+                }
+                for r in sv.get("strike_profile", []) or []
+                if isinstance(r, dict) and isinstance(r.get("strike"), (int, float)) and 700 <= r["strike"] <= 810
+            ],
+        }
+
+    compact_json = {
+        "schema_version": "1.0",
+        "timestamp_ct": ts_ct,
+        "timestamp_utc": gen_utc_str,
+        "run_tag": run_tag,
+        "summary": flat_row,
+        "gex_scopes": compact_scopes,
+        "verified_headlines": snap.get("verified_headlines", []),
+        "gamma_tracker": snap.get("gamma_tracker"),
+        "intraday_feed": snap.get("intraday_feed"),
+    }
+    if caveat:
+        flat_row["caveat"] = caveat
+        compact_json["caveat"] = caveat
+    compact_json.update(build_enrichment(snap, spy, assets, futs, cboe_cur))
+    return flat_row, compact_json, {
+        "og": og, "scopes": scopes, "s_next": s_next, "s_45d": s_45d,
+        "s_opex": s_opex, "s_all": s_all, "caveat": caveat, "spy": spy,
+        "spy_close": spy_close, "cboe_cur": cboe_cur,
+    }
+
+
 def ensure_repo():
     tar_backup = os.path.join(STORE_ROOT, "horsey_repo_backup.tar.gz")
     if not os.path.exists(os.path.join(REPO_DIR, ".git")):
@@ -279,7 +433,7 @@ def build_enrichment(snap, spy, assets, futs, cboe_cur):
         "vol_term_structure": {k: vt.get(k) for k in ("vix_over_vix3m", "vix9d_minus_vix", "vix_minus_vix3m", "regime", "note")},
         "assets_table": assets_table,
         "futures_table": fut_table,
-        "gex_meta": {k: snap["options_gex"].get(k) for k in ("chain_timestamp", "gex_spot", "next_session_expiry", "monthly_opex_expiry", "units", "dealer_assumption", "formula")},
+        "gex_meta": {k: (snap.get("options_gex") or {}).get(k) for k in ("chain_timestamp", "gex_spot", "next_session_expiry", "monthly_opex_expiry", "units", "dealer_assumption", "formula")},
     }
 
 
@@ -455,6 +609,42 @@ def run_morning_charts(day, run_tag):
         return None
 
 
+
+def backup_repo_to_store():
+    """Copy monitor scripts into the durable store and tarball the repo.
+
+    A tar or gzip failure (seen on the FUSE store as 'Invalid argument') is a
+    warning only and must not abort a later commit or push.
+    """
+    os.makedirs(STORE_ROOT, exist_ok=True)
+    for fn in ["spy_gamma_monitor.py", "sync_github_archive.py", "spy_gamma_snapshot.json", "spy_gamma_report.md"]:
+        sp = os.path.join("/workspace", fn)
+        if os.path.exists(sp):
+            shutil.copyfile(sp, os.path.join(STORE_ROOT, fn))
+    tar_backup = os.path.join(STORE_ROOT, "horsey_repo_backup.tar.gz")
+    try:
+        subprocess.run(["tar", "-czf", tar_backup, "-C", "/workspace", "horsey"], check=True)
+        return True
+    except Exception as e:
+        print("WARNING: store tar backup failed; continuing to push:", e)
+        return False
+
+
+def push_archive(ok_to_publish):
+    """Push main when gh is authenticated. Independent of store backup success."""
+    gh_check = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True)
+    if not ok_to_publish:
+        print("PUSH_SKIPPED: allowlist refusal")
+        return False
+    if gh_check.returncode == 0:
+        subprocess.run(["gh", "auth", "setup-git"], check=False)
+        push = subprocess.run(["git", "push", "-u", "origin", "main"], cwd=REPO_DIR, capture_output=True, text=True)
+        print("PUSH_RC:", push.returncode, push.stdout.strip(), push.stderr.strip())
+        return push.returncode == 0
+    print("GH_AUTH_PENDING: committed locally & mirrored to persistent store; will push automatically once gh is authenticated.")
+    return False
+
+
 def _main_unlocked():
     # Pull CEO decisions committed from the web app before writing anything (avoids push conflicts)
     try:
@@ -510,111 +700,10 @@ def _main_unlocked():
         if os.path.exists(src):
             shutil.copyfile(src, os.path.join(REPO_DIR, "scripts", dst_name))
 
-    spy = snap["spy"]
-    og = snap["options_gex"]
-    scopes = og["scopes"]
-    s_next = scopes["next_session"]
-    s_45d = scopes["upcoming_45d"]
-    s_opex = scopes["monthly_opex"]
-    s_all = scopes["upcoming_all"]
-    assets = snap.get("assets", {})
-    futs = snap.get("futures", {})
+    flat_row, compact_json, gex = build_archive_records(snap, ts_ct, gen_utc_str, run_tag, date_str=date_str)
+    s_45d = gex["s_45d"]
+    spy_close = gex["spy_close"]
 
-    def top_wall(arr):
-        return arr[0]["strike"] if arr else None
-
-    # Live intraday overlay (spy_gamma_monitor sets live=True + regular_close during RTH/pre-market)
-    spy_live = spy.get("close") if spy.get("live") else None
-    spy_close = spy.get("regular_close", spy.get("close"))  # prior COMPLETED regular-session close
-    cboe_cur = spy_live or safe_get(spy, "cboe_quote", "data", "current_price") or og.get("gex_spot") or spy_close
-    sma200 = safe_get(spy, "sma", "200", "value")
-    sma200_d = safe_get(spy, "sma", "200", "distance_dollars")
-    sma200_p = safe_get(spy, "sma", "200", "distance_pct")
-
-    flat_row = {
-        "timestamp_ct": ts_ct,
-        "timestamp_utc": gen_utc_str,
-        "session_date": snap.get("requested_completed_session", date_str),
-        "run_tag": run_tag,
-        "spy_price": cboe_cur,
-        "spy_regular_close": spy_close,
-        "spy_1d_pct": rnd(safe_get(spy, "returns_pct", "1"), 4),
-        "spy_volume": spy.get("volume"),
-        "spy_rel_vol_20d": rnd(spy.get("volume_vs_prior_20")),
-        "spy_sma_200": sma200,
-        "spy_sma_200_dist_dollars": round(sma200_d, 4) if sma200_d is not None else None,
-        "spy_sma_200_dist_pct": round(sma200_p, 4) if sma200_p is not None else None,
-        "spy_sma_20": safe_get(spy, "sma", "20", "value"),
-        "spy_sma_50": safe_get(spy, "sma", "50", "value"),
-        "gex_spot_ref": og.get("gex_spot"),
-        "net_gex_0dte_dollars": round(s_next["totals"]["net_gex"], 2),
-        "net_gex_45d_dollars": round(s_45d["totals"]["net_gex"], 2),
-        "net_gex_opex_dollars": round(s_opex["totals"]["net_gex"], 2),
-        "net_gex_all_dollars": round(s_all["totals"]["net_gex"], 2),
-        "call_wall_0dte": top_wall(s_next.get("call_walls_by_gex", [])),
-        "put_wall_0dte": top_wall(s_next.get("put_walls_by_gex", [])),
-        "call_wall_45d": top_wall(s_45d.get("call_walls_by_gex", [])),
-        "put_wall_45d": top_wall(s_45d.get("put_walls_by_gex", [])),
-        "zero_gamma_0dte": safe_get(s_next, "zero_gamma_repriced_model", "zero_gamma_level"),
-        "zero_gamma_45d": safe_get(s_45d, "zero_gamma_repriced_model", "zero_gamma_level"),
-        "node_735_0dte_net_gex": rnd(safe_get(s_next, "node_735", "net_gex"), 2),
-        "node_735_0dte_call_oi": safe_get(s_next, "node_735", "call_oi"),
-        "node_735_0dte_put_oi": safe_get(s_next, "node_735", "put_oi"),
-        "node_735_0dte_call_vol": safe_get(s_next, "node_735", "call_volume"),
-        "node_735_0dte_put_vol": safe_get(s_next, "node_735", "put_volume"),
-        "node_735_45d_net_gex": rnd(safe_get(s_45d, "node_735", "net_gex"), 2),
-        "vix": safe_get(assets, "^VIX", "close"),
-        "vix_1d_pct": rnd(safe_get(assets, "^VIX", "returns_pct", "1"), 4),
-        "vix9d": safe_get(assets, "^VIX9D", "close"),
-        "vix3m": safe_get(assets, "^VIX3M", "close"),
-        "vvix": safe_get(assets, "^VVIX", "close"),
-        "nvda_1d_pct": rnd(safe_get(assets, "NVDA", "returns_pct", "1"), 4),
-        "sox_1d_pct": rnd(safe_get(assets, "^SOX", "returns_pct", "1"), 4),
-        "smh_1d_pct": rnd(safe_get(assets, "SMH", "returns_pct", "1"), 4),
-        "bkx_1d_pct": rnd(safe_get(assets, "^BKX", "returns_pct", "1"), 4),
-        "kbwb_1d_pct": rnd(safe_get(assets, "KBWB", "returns_pct", "1"), 4),
-        "live_quote_session": snap.get("live_quote_session"),
-        "es_quote": safe_get(futs, "ES=F", "quote", "price"),
-        "nq_quote": safe_get(futs, "NQ=F", "quote", "price"),
-    }
-
-    compact_scopes = {}
-    for sk, sv in scopes.items():
-        compact_scopes[sk] = {
-            "expirations": sv.get("expirations"),
-            "totals": sv.get("totals"),
-            "call_walls_by_gex": sv.get("call_walls_by_gex", [])[:5],
-            "put_walls_by_gex": sv.get("put_walls_by_gex", [])[:5],
-            "node_735": sv.get("node_735"),
-            "zero_gamma_repriced_model": sv.get("zero_gamma_repriced_model"),
-            "strikes_700_810": [
-                {
-                    "strike": r["strike"],
-                    "net_gex": round(r["net_gex"], 2),
-                    "call_gex": round(r["call_gex"], 2),
-                    "put_gex": round(r["put_gex"], 2),
-                    "call_oi": r["call_oi"],
-                    "put_oi": r["put_oi"],
-                    "call_vol": r["call_volume"],
-                    "put_vol": r["put_volume"],
-                }
-                for r in sv.get("strike_profile", [])
-                if 700 <= r["strike"] <= 810
-            ],
-        }
-
-    compact_json = {
-        "schema_version": "1.0",
-        "timestamp_ct": ts_ct,
-        "timestamp_utc": gen_utc_str,
-        "run_tag": run_tag,
-        "summary": flat_row,
-        "gex_scopes": compact_scopes,
-        "verified_headlines": snap.get("verified_headlines", []),
-        "gamma_tracker": snap.get("gamma_tracker"),
-        "intraday_feed": snap.get("intraday_feed"),  # RTH watcher reads 5m/tod RVOL, GEX-by-spot, ES overnight in SPY terms
-    }
-    compact_json.update(build_enrichment(snap, spy, assets, futs, cboe_cur))
     compact_json["md_rel_path"] = f"snapshots/{yyyy}/{mm}/{date_str}/{hhmm}-ct-{run_tag}.md"
     compact_json["json_rel_path"] = f"snapshots/{yyyy}/{mm}/{date_str}/{hhmm}-ct-{run_tag}.json"
 
@@ -700,31 +789,19 @@ def _main_unlocked():
     if not ok_to_publish:
         print("NO_COMMIT_NO_PUSH: allowlist refusal (see REFUSED above)")
     elif staged_now:
-        msg = f"SPY gamma snapshot {dt_ct.strftime('%Y-%m-%d %H:%M CT')} ({run_tag}: SPY ${(flat_row['spy_price'] or spy_close or 0):.2f}, 45D GEX {s_45d['totals']['net_gex']/1e9:.2f}B, VIX {flat_row['vix']})"
+        gex_45 = rounded_net_gex(s_45d)
+        gex_part = f"45D GEX {gex_45/1e9:.2f}B" if isinstance(gex_45, (int, float)) else "GEX unavailable"
+        vix_part = flat_row["vix"] if flat_row.get("vix") is not None else "NA"
+        msg = f"SPY gamma snapshot {dt_ct.strftime('%Y-%m-%d %H:%M CT')} ({run_tag}: SPY ${(flat_row['spy_price'] or spy_close or 0):.2f}, {gex_part}, VIX {vix_part})"
         subprocess.run(["git", "commit", "-m", msg], cwd=REPO_DIR, check=True)
         print("COMMITTED:", msg, "| paths:", len(staged_now))
     else:
         print("NO_CHANGES")
 
-    # Persist scripts + git repo into durable agent store
-    os.makedirs(STORE_ROOT, exist_ok=True)
-    for fn in ["spy_gamma_monitor.py", "sync_github_archive.py", "spy_gamma_snapshot.json", "spy_gamma_report.md"]:
-        sp = os.path.join("/workspace", fn)
-        if os.path.exists(sp):
-            shutil.copyfile(sp, os.path.join(STORE_ROOT, fn))
-    tar_backup = os.path.join(STORE_ROOT, "horsey_repo_backup.tar.gz")
-    subprocess.run(["tar", "-czf", tar_backup, "-C", "/workspace", "horsey"], check=True)
-
-    # Push via gh/git if gh CLI is authenticated
-    gh_check = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True)
-    if not ok_to_publish:
-        print("PUSH_SKIPPED: allowlist refusal")
-    elif gh_check.returncode == 0:
-        subprocess.run(["gh", "auth", "setup-git"], check=False)
-        push = subprocess.run(["git", "push", "-u", "origin", "main"], cwd=REPO_DIR, capture_output=True, text=True)
-        print("PUSH_RC:", push.returncode, push.stdout.strip(), push.stderr.strip())
-    else:
-        print("GH_AUTH_PENDING: committed locally & mirrored to persistent store; will push automatically once gh is authenticated.")
+    # Persist scripts + git repo into durable agent store, then push.
+    # A tar/gzip store-backup failure must not abort the push.
+    backup_repo_to_store()
+    push_archive(ok_to_publish)
 
 
 

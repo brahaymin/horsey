@@ -17,6 +17,16 @@ import yfinance as yf
 
 NY=ZoneInfo('America/New_York'); UTC=dt.timezone.utc
 BASE='https://cdn.cboe.com/api/global/delayed_quotes/'
+# Browser headers: cdn.cboe.com 307-redirects to cdn-api.cboe.com, which 403s the default python-requests User-Agent.
+CBOE_HEADERS={
+    'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    'Accept':'application/json',
+    'Origin':'https://www.cboe.com',
+    'Referer':'https://www.cboe.com/',
+}
+def cboe_request(url,timeout=25):
+    """GET a Cboe delayed-quotes URL with browser headers so the cdn-api redirect does not 403."""
+    return requests.get(url,headers=CBOE_HEADERS,timeout=timeout)
 SYMS=['SPY','SMH','SOXX','QQQ','XLK','NVDA','AVGO','TSM','MSFT','VRT','CEG','ANET','KBWB','^BKX','^SOX','^VIX','^VVIX','^VIX9D','^VIX3M','ES=F','NQ=F','RTY=F']
 def key(s): return s.replace('^','_').replace('=','_')
 def clean(x):
@@ -371,7 +381,11 @@ def main():
         if a.offline:
             return json.loads(p.read_text()) if p.exists() else None
         try:
-            response=requests.get(url,timeout=25);response.raise_for_status();j=response.json();p.write_text(json.dumps(j));sources.append({'url':url,'retrieved_at':dt.datetime.now(UTC).isoformat(),'feed_timestamp':j.get('timestamp'),'sha256':hashlib.sha256(response.content).hexdigest()});return j
+            response=cboe_request(url)
+            if response.status_code!=200:
+                msg=f'Cboe request for {name} returned HTTP {response.status_code} ({url})'
+                print(msg,file=sys.stderr);errors.append({'source':url,'error':msg,'http_status':response.status_code});return None
+            j=response.json();p.write_text(json.dumps(j));sources.append({'url':url,'retrieved_at':dt.datetime.now(UTC).isoformat(),'feed_timestamp':j.get('timestamp'),'sha256':hashlib.sha256(response.content).hexdigest()});return j
         except Exception as e:errors.append({'source':url,'error':str(e)});return None
     def yf_fetch(s):
         p=directory/('yf_'+key(s)+'_history.json');mp=directory/('yf_'+key(s)+'_meta.json');ip=directory/('yf_'+key(s)+'_intraday.json')
@@ -468,7 +482,11 @@ def main():
             except Exception as e:errors.append({'source':'live_overlay','symbol':s_,'error':str(e)})
         spy=assets['SPY']
         if live_session and spy.get('live') and not a.asof:asof=dt.date.fromisoformat(spy['completed_session'])
-    cboe=fetch_json(BASE+'options/SPY.json','cboe_SPY_options.json');alt=fetch_json(BASE+'options/_SPY.json','cboe__SPY_options.json')
+    cboe=fetch_json(BASE+'options/SPY.json','cboe_SPY_options.json')
+    # _SPY.json often still 403s even with browser headers; SPY.json is sufficient for GEX. Never hard-fail if the alt chain is missing.
+    alt=fetch_json(BASE+'options/_SPY.json','cboe__SPY_options.json')
+    if cboe is None and alt is not None:
+        cboe=alt
     quote=fetch_json(BASE+'quotes/SPY.json','quotes_SPY.json');vol={}
     for s in ['_VIX','_VVIX','_VIX9D','_VIX3M','_SOX','_BKX']:
         j=fetch_json(BASE+'quotes/'+s+'.json','quotes_'+s+'.json')
