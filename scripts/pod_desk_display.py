@@ -89,6 +89,8 @@ def current_stop(p):
 def event_label(ev, ev_map):
     if ev in ev_map:
         return ev_map[ev]
+    if str(ev).upper() in ev_map:  # guard events (EXIT_SKIPPED_NOT_LONG, RECON_MISMATCH, RUNNER_KILLED) in any case
+        return ev_map[str(ev).upper()]
     if RUNNER_START.match(ev):
         return "Paper runner started"
     if RUNNER_DONE.match(ev):
@@ -326,6 +328,9 @@ def main():
         "entry_blocked_duplicate_open": "Entry blocked (contract already open)",
         "no_quote": "No quote available",
         "loop_error": "Runner error (retried)",
+        "EXIT_SKIPPED_NOT_LONG": "Exit skipped: no position",
+        "RECON_MISMATCH": "Position check mismatch",
+        "RUNNER_KILLED": "Runner stopped by kill switch",
     }
     activity = []
     for e in log:

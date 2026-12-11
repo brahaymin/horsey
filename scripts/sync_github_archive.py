@@ -610,6 +610,26 @@ def run_morning_charts(day, run_tag):
 
 
 
+TICKER_MONITOR_PYTHON = "/workspace/spy_gamma_venv/bin/python"  # scipy for the zero-gamma model
+
+
+def run_ticker_monitor():
+    """Fail-safe hook (Dec 11 2026): IWM gamma snapshot, SPY/IWM OI archive (07:30-12:00 and 14:00-15:00 CT,
+    once each per day) and fixed-time SPY/IWM walls when this run lands near 13:30/14:00/14:30/14:45/15:00 CT.
+    Writes only gitignored pod/market_data/ (picked up by the vault build below). Any failure only prints."""
+    tgm = os.path.join(REPO_DIR, "scripts", "ticker_gamma_monitor.py")
+    if not os.path.exists(tgm):
+        return None
+    try:
+        py = TICKER_MONITOR_PYTHON if os.path.exists(TICKER_MONITOR_PYTHON) else sys.executable
+        r = subprocess.run([py, tgm, "--mode", "auto"], cwd=REPO_DIR, capture_output=True, text=True, timeout=180)
+        print("ticker monitor rc", r.returncode, (r.stdout or r.stderr or "").strip()[-300:])
+        return r.returncode
+    except Exception as e:
+        print("ticker monitor skipped:", e)
+        return None
+
+
 def backup_repo_to_store():
     """Copy monitor scripts into the durable store and tarball the repo.
 
@@ -757,6 +777,7 @@ def _main_unlocked():
     except Exception as e:
         print("daily tracker skipped:", e)
     run_morning_charts(safe_get(snap, "gamma_tracker", "tracker_date") or date_str, run_tag)
+    run_ticker_monitor()
 
     with open(os.path.join(REPO_DIR, "README.md"), "w") as f:
         f.write(README_CONTENT)
