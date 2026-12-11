@@ -32,7 +32,8 @@ def make_fixture(root):
         "entries": 2,
         "positions": [{"tid": "ITGT-0611-2", "sym": "SPY261214C00712000", "u": "SPY", "qty": 1,
                        "entry": 4.2, "entry_time": "2026-12-11T12:30:00-06:00", "stop": 3.5, "fallback": False,
-                       "entry_order_ids": ["0f8fad5b-d9cb-469f-a165-70867728950e"]}],
+                       "entry_order_ids": ["0f8fad5b-d9cb-469f-a165-70867728950e"],
+                       "stop": 1.68, "ustop": 710.0, "stop_policy": "v2", "right": "C"}],
         "closed": [{"tid": "ITGT-0611-1", "sym": "IWM261214P00264000", "u": "IWM", "qty": 3, "entry": 1.8,
                     "entry_time": "2026-12-11T12:10:00-06:00", "exit": 1.5, "exit_time": "2026-12-11T12:40:00-06:00",
                     "exit_reason": "premium_stop", "pnl": -90.0, "fallback": False},
@@ -50,6 +51,15 @@ def make_fixture(root):
          "exit_reason": "premium_stop", "exit_time": "2026-12-11T12:40:00-06:00", "ts_ct": "2026-12-11T12:40:01-06:00"},
         {"ev": "entered", "tid": "ITGT-0611-2", "sym": "SPY261214C00712000", "qty": 1, "entry": 4.2,
          "entry_time": "2026-12-11T12:30:00-06:00", "ts_ct": "2026-12-11T12:30:05-06:00"},
+        {"tag": "ITGT-0611-1", "sym": "IWM261214P00264000", "qty": 3, "limit": 1.49, "ev": "exit_submitted",
+         "ts_ct": "2026-12-11T12:39:50-06:00"},
+        {"positions": [{"tid": "ITGT-0611-2", "sym": "SPY261214C00712000", "qty": 1, "entry": 4.2,
+                        "old_stop": 3.5, "new_catastrophe_stop": 1.68, "ustop": 710.0, "right": "C"}],
+         "ev": "open_positions_migrated_v2", "ts_ct": "2026-12-11T13:10:42-06:00"},
+        {"catastrophe_premium_stop": "-60% of entry premium, mid (intrabar ok)", "ev": "stop_policy_v2",
+         "ts_ct": "2026-12-11T13:10:42-06:00"},
+        {"stop_policy": "v2", "ev": "runner4_start", "ts_ct": "2026-12-11T13:10:42-06:00"},
+        {"ev": "some_future_runner_event", "ts_ct": "2026-12-11T13:11:00-06:00"},
     ]
     (ex / "log.jsonl").write_text("".join(json.dumps(e) + "\n" for e in log))
     (tk / "2026-12-11_paper_tickets.json").write_text(json.dumps({"tickets": [
@@ -162,6 +172,41 @@ class PodDeskDisplayTest(unittest.TestCase):
         for bad in ("_alpaca_rth", "pod_engine", "_pod_governance", "_paper_mode", "runner", "subprocess", "requests", "urllib"):
             self.assertNotIn("import " + bad, src)
             self.assertNotIn("from " + bad, src)
+
+    def test_runner4_and_stop_policy_labels(self):
+        labels = [a["event"] for a in self.out["activity"]]
+        self.assertIn("Paper runner restarted (stop policy v2)", labels)
+        self.assertIn("Exit order submitted", labels)
+        self.assertIn("Stop policy updated (5-minute close stop + catastrophe stop)", labels)
+        self.assertIn("Open positions moved to new stop policy", labels)
+        for raw in ("runner4_start", "exit_submitted", "stop_policy_v2", "open_positions_migrated_v2",
+                    "Runner4 Start", "Exit Submitted", "Stop Policy V2", "Open Positions Migrated V2",
+                    "some_future_runner_event", "Some Future Runner Event"):
+            self.assertNotIn(raw, labels)
+        exit_rows = [a for a in self.out["activity"] if a["event"] == "Exit order submitted"]
+        self.assertTrue(exit_rows and "ITGT-0611-1" in exit_rows[0]["detail"])
+        self.assertFalse(self.out["runner"]["finished"])
+
+    def test_generic_runner_done_detection(self):
+        logp = self.root / "pod" / "exec_1211" / "log.jsonl"
+        with open(logp, "a") as f:
+            f.write(json.dumps({"ev": "runner4_done", "ts_ct": "2026-12-11T14:56:00-06:00"}) + "\n")
+        out = self.mod.build()
+        self.assertTrue(out["runner"]["finished"])
+        self.assertEqual(out["activity"][-1]["event"], "Paper runner finished")
+        with open(logp, "a") as f:
+            f.write(json.dumps({"ev": "runner7_start", "ts_ct": "2026-12-11T14:57:00-06:00"}) + "\n")
+        out = self.mod.build()
+        self.assertFalse(out["runner"]["finished"])
+        self.assertEqual(out["activity"][-1]["event"], "Paper runner started")
+
+    def test_open_position_shows_current_v2_stop(self):
+        pos = self.out["open_positions"]
+        self.assertEqual(len(pos), 1)
+        self.assertIn("5-minute close below SPY 710.0", pos[0]["stop"])
+        self.assertIn("catastrophe stop $1.68", pos[0]["stop"])
+        self.assertIn("-60% of entry", pos[0]["stop"])
+        self.assertIn("Current stop: 5-minute close below SPY 710.0", self.rows()["ITGT-0611-2"]["stop_target"])
 
 
 if __name__ == "__main__":

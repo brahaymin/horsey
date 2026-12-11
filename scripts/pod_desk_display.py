@@ -15,6 +15,8 @@ CT = ZoneInfo("America/Chicago")
 EX = os.path.join(ROOT, "pod", "exec_1211")
 OUT = os.path.join(ROOT, "pod", "pod_desk_today.json")
 SESSION = "2026-12-11"
+RUNNER_START = re.compile(r"^runner\d*_start$")
+RUNNER_DONE = re.compile(r"^runner\d*_done$")
 MON = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
 
 def rj(p):
@@ -51,6 +53,47 @@ def ct_label(iso):
 def money(v):
     try: return "$%.2f" % float(v)
     except Exception: return None
+
+def current_stop(p):
+    """Plain-words CURRENT stop for an open position, from the runner state."""
+    if not isinstance(p, dict):
+        return None
+    if str(p.get("stop_policy") or "") == "v2":
+        u = p.get("u") or ""
+        right = str(p.get("right") or "").upper()
+        if not right:
+            w = occ_words(p.get("sym")) or ""
+            right = "C" if w.endswith("Call") else ("P" if w.endswith("Put") else "")
+        parts = []
+        if p.get("ustop") is not None and right in ("C", "P"):
+            parts.append("5-minute close %s %s %s" % ("below" if right == "C" else "above", u, p.get("ustop")))
+        elif p.get("fb_vw") is not None and right in ("C", "P"):
+            parts.append("5-minute close %s session VWAP %s" % ("below" if right == "C" else "above", p.get("fb_vw")))
+        if p.get("stop") is not None:
+            cat = "catastrophe stop " + (money(p.get("stop")) or "—")
+            try:
+                if p.get("entry"):
+                    pct = round((1 - float(p["stop"]) / float(p["entry"])) * 100)
+                    if pct > 0:
+                        cat += " (-%d%% of entry)" % pct
+                    elif float(p["stop"]) >= float(p["entry"]):
+                        cat += " (at or above entry)"
+            except Exception:
+                pass
+            parts.append(cat)
+        return ("Current stop: " + " + ".join(parts)) if parts else None
+    if p.get("stop") is not None:
+        return "Current stop: " + (money(p.get("stop")) or "—") + " premium"
+    return None
+
+def event_label(ev, ev_map):
+    if ev in ev_map:
+        return ev_map[ev]
+    if RUNNER_START.match(ev):
+        return "Paper runner started"
+    if RUNNER_DONE.match(ev):
+        return "Paper runner finished"
+    return "Runner update"
 
 def exit_status(p):
     try:
@@ -107,8 +150,8 @@ def main():
                 except Exception: pass
     except Exception: pass
     # runner finished?
-    last_start = max([i for i, e in enumerate(log) if str(e.get("ev", "")).endswith("_start")] or [-1])
-    finished = any(str(e.get("ev", "")).endswith("_done") for e in log[last_start+1:]) if last_start >= 0 else False
+    last_start = max([i for i, e in enumerate(log) if RUNNER_START.match(str(e.get("ev", "")))] or [-1])
+    finished = any(RUNNER_DONE.match(str(e.get("ev", ""))) for e in log[last_start+1:]) if last_start >= 0 else False
 
     tickets = {}
     order = []
@@ -168,6 +211,8 @@ def main():
             row["fill"] = f"{money(p.get('entry')) or '—'} at {ct_label(p.get('entry_time')) or '—'}"
             note = "Open position"
             if p.get("fallback"): note = "Open position (afternoon fallback entry)"
+            cs = current_stop(p)
+            if cs: row["stop_target"] = cs + " · " + row["stop_target"].split(" · Target: ")[0].replace("Stop: ", "Planned stop: ") + " · Target: " + row["stop_target"].split(" · Target: ", 1)[-1]
         elif tid in closed:
             p = closed[tid]
             _, note = exit_label(p.get("exit_reason"))
@@ -236,7 +281,7 @@ def main():
     for p in st.get("positions") or []:
         pos_rows.append({"contract": occ_words(p.get("sym")) or "Contract pending", "qty": p.get("qty"),
                          "entry": money(p.get("entry")), "since": ct_label(p.get("entry_time")),
-                         "stop": money(p.get("stop")), "ticket": p.get("tid") if str(p.get("tid","")).startswith("ITGT-") else "Afternoon fallback"})
+                         "stop": current_stop(p) or money(p.get("stop")) or "—", "ticket": p.get("tid") if str(p.get("tid","")).startswith("ITGT-") else "Afternoon fallback"})
     fill_rows = []
     for e in log:
         ev = e.get("ev")
@@ -250,12 +295,17 @@ def main():
                               "contract": occ_words(e.get("sym")) or "Contract pending", "qty": e.get("qty"), "price": money(e.get("exit")),
                               "ticket": e.get("tid") if str(e.get("tid","")).startswith("ITGT-") else "Afternoon fallback"})
 
-    EV = {
+    EV_MAP = {
         "runner_start": "Paper runner started",
         "runner2_start": "Paper runner started (tickets 1–3)",
         "runner3_start": "Paper runner started (tickets 1–5, cap 5)",
         "runner2_done": "Paper runner finished",
         "runner3_done": "Paper runner finished",
+        "runner4_start": "Paper runner restarted (stop policy v2)",
+        "runner4_done": "Paper runner finished",
+        "exit_submitted": "Exit order submitted",
+        "stop_policy_v2": "Stop policy updated (5-minute close stop + catastrophe stop)",
+        "open_positions_migrated_v2": "Open positions moved to new stop policy",
         "tickets_4_5_loaded": "Tickets 4–5 loaded",
         "ticket_disarmed": "Ticket disarmed",
         "ticket_disarmed_history": "Ticket disarmed (earlier close below its level)",
@@ -280,8 +330,8 @@ def main():
     activity = []
     for e in log:
         ev = str(e.get("ev") or "")
-        lab = EV.get(ev) or " ".join(w.capitalize() for w in ev.split("_")) or "Event"
-        tid = e.get("tid")
+        lab = event_label(ev, EV_MAP)
+        tid = e.get("tid") or e.get("tag")
         det = []
         if tid: det.append(tid if str(tid).startswith("ITGT-") else "Afternoon fallback")
         if e.get("sym") and occ_words(e.get("sym")): det.append(occ_words(e.get("sym")))
@@ -294,6 +344,19 @@ def main():
         if ev == "triggered" and e.get("close") is not None:
             det.append(f"5-minute close {e.get('close')}")
         if ev == "entered": det.append(f"{e.get('qty')} @ {money(e.get('entry'))}")
+        if ev == "exit_submitted":
+            det.append("%s contract%s" % (e.get("qty"), "" if e.get("qty") == 1 else "s") + ((" · limit " + money(e.get("limit"))) if e.get("limit") is not None else (" · market" if e.get("type") == "market" else "")))
+        if ev == "open_positions_migrated_v2":
+            for a in e.get("positions") or []:
+                if isinstance(a, dict):
+                    bits = [str(a.get("tid") or "")]
+                    if a.get("old_stop") is not None: bits.append("previous premium stop " + (money(a.get("old_stop")) or "—"))
+                    if a.get("new_catastrophe_stop") is not None: bits.append("catastrophe stop " + (money(a.get("new_catastrophe_stop")) or "—"))
+                    if a.get("ustop") is not None: bits.append("structure stop level %s %s" % (a.get("sym") and (occ_words(a.get("sym")) or "").split(" ")[0] or "", a.get("ustop")))
+                    det.append(" · ".join(b for b in bits if b.strip()))
+        if ev == "stop_policy_v2":
+            if e.get("catastrophe_premium_stop"): det.append("Catastrophe stop: " + str(e.get("catastrophe_premium_stop")).replace("-", "−", 1))
+            if e.get("primary_exit"): det.append("Primary exit: 5-minute close beyond the ticket's underlying stop")
         if ev == "exited": det.append(f"{e.get('qty')} @ {money(e.get('exit'))} · {exit_label(e.get('exit_reason'))[1]}")
         activity.append({"time": ct_label(e.get("ts_ct")), "event": lab, "detail": " · ".join(str(x) for x in det)})
 
