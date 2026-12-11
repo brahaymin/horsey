@@ -384,6 +384,8 @@ def week_start_ct(now: datetime) -> datetime:
 
 
 def build_scorecard(trades: List[dict], now: datetime, flag_on: Optional[bool] = None) -> Dict[str, Any]:
+    # OPS_ERROR rows (e.g. the Dec 11 accidental short) are kept in the trade log but are not strategy trades.
+    trades = [r for r in trades if not (isinstance(r, dict) and (r.get("ops_error") is True or r.get("exclude_from_strategy") is True))]
     ws = week_start_ct(now)
     wk = []
     for r in trades:

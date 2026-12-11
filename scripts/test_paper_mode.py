@@ -422,5 +422,60 @@ class FloorPlusStopPolicyV2WorstCaseCap(Base):
             self.assertIs(g["ticket"]["worst_case_cap_applied"], False)
 
 
+class OpsErrorRowsExcluded(unittest.TestCase):
+    """OPS_ERROR rows (e.g. the Dec 11 accidental short) stay in the trade log but are not strategy trades:
+    excluded from scorecard closed/open counts, from strategy P&L, and from the weekly summary."""
+    NOW = datetime(2026, 12, 11, 16, 0, tzinfo=__import__("zoneinfo").ZoneInfo("America/Chicago"))
+
+    def rows(self):
+        base = {"execution_source": "alpaca_paper", "specialist": "Intraday Tape & Gamma Tactician",
+                "regime_tags": ["short_gamma_backwardation"], "active_rule_factors": []}
+        return [
+            {**base, "ticket_id": "S1", "setup_type": "Pin rejection fade", "opened_ct": "2026-12-11T12:20:17-0600",
+             "closed_ct": "2026-12-11T12:47:13-0600", "outcome": "loss", "realized_r": -1.12, "realized_pnl_dollars": -141.0},
+            {**base, "ticket_id": "S2", "setup_type": "Put-wall break", "opened_ct": "2026-12-11T13:45:13-0600",
+             "closed_ct": "2026-12-11T14:53:59-0600", "outcome": "win", "realized_r": 0.27, "realized_pnl_dollars": 50.0},
+            {"ticket_id": "OPS", "execution_source": "alpaca_paper", "ops_error": True, "exclude_from_strategy": True,
+             "tag": "OPS_ERROR", "opened_ct": "2026-12-11T14:55:39-0600", "closed_ct": "2026-12-11T14:56:43-0600",
+             "outcome": "ops_error", "realized_r": None, "realized_pnl_dollars": -14.0},
+        ]
+
+    def test_scorecard_counts_and_pnl_exclude_ops_error(self):
+        sc = pm.build_scorecard(self.rows(), self.NOW, True)
+        for per in ("week", "all"):
+            p = sc[per]
+            self.assertEqual((p["closed"], p["open"]), (2, 0), per)          # not closed, not shown as open
+            self.assertEqual(p["overall"]["trades"], 2, per)
+            self.assertEqual(p["overall"]["pnl"], -91.0, per)                # -141 + 50; the -14 ops loss is excluded
+        without = pm.build_scorecard(self.rows()[:2], self.NOW, True)
+        self.assertEqual(sc["week"], without["week"])
+        self.assertEqual(sc["all"], without["all"])
+
+    def test_ops_row_with_loss_outcome_still_excluded(self):
+        rows = self.rows()
+        rows[2]["outcome"] = "loss"                                         # even if mislabelled as a loss
+        p = pm.build_scorecard(rows, self.NOW, True)["week"]
+        self.assertEqual((p["closed"], p["overall"]["pnl"]), (2, -91.0))
+
+    def test_weekly_summary_excludes_ops_error(self):
+        path = gov.TRADES
+        path.parent.mkdir(parents=True, exist_ok=True)
+        saved = path.read_text(encoding="utf-8") if path.exists() else None
+        try:
+            path.write_text("".join(json.dumps(r) + "\n" for r in self.rows()), encoding="utf-8")
+            doc = gov.rebuild_weekly_summary()
+            self.assertEqual(doc["cumulative"]["closed_trades"], 2)
+            path.write_text("".join(json.dumps(r) + "\n" for r in self.rows()[:2]), encoding="utf-8")
+            ref = gov.rebuild_weekly_summary()
+            for k in ("cumulative", "week"):
+                self.assertEqual(doc[k], ref[k], k)
+        finally:
+            if saved is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_text(saved, encoding="utf-8")
+            gov.rebuild_weekly_summary()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

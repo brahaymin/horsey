@@ -637,7 +637,7 @@ def rebuild_paper_scorecard(trades: Optional[List[dict]] = None, now: Optional[d
 
 
 def rebuild_weekly_summary() -> dict:
-    trades = rjl(TRADES)
+    trades = [t for t in rjl(TRADES) if not (t.get("ops_error") is True or t.get("exclude_from_strategy") is True)]
     now = now_ct()
     # ISO week Mon-Sun in CT
     week_start = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
