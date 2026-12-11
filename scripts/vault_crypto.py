@@ -437,6 +437,18 @@ def collect_state_files() -> dict:
             else:
                 add_text(rel, p)
 
+    # Pod Desk (display-only): regenerate today's paper-runner panel data on every vault build.
+    # Read-only over pod/exec_1211 and today's ticket files; never fatal.
+    try:
+        import importlib.util as _ilu2
+        _dp = Path(__file__).resolve().parent / "pod_desk_display.py"
+        if _dp.exists():
+            _sp2 = _ilu2.spec_from_file_location("_pod_desk_display", str(_dp))
+            _pd = _ilu2.module_from_spec(_sp2); _sp2.loader.exec_module(_pd)
+            files["pod/pod_desk_today.json"] = _pd.build()
+    except Exception as _e2:
+        print(f"pod desk display skipped: {_e2}", file=sys.stderr)
+
     for k in [k for k in files if not memo_publishable(k, approved=approved)]:
         files.pop(k, None)
     return files
