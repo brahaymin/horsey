@@ -340,6 +340,9 @@ ENGINE_DEFAULTS: Dict[str, Any] = {
     # Dec 11 2026 paper data-collection mode. Default OFF; only a literal JSON true enables it (CEO approval is
     # recorded next to the flag in the local limits file). PAPER ONLY: see scripts/_paper_mode.py.
     "paper_min_one_contract": False,
+    # Stop policy v2 as the PAPER default (CEO Dec 11 2026 13:17 CT). Code default OFF; only a literal JSON true in
+    # pod/risk/limits.json -> paper_engine turns it on, and it only ever adds the $550 worst-case cap on paper.
+    "stop_policy_v2": False,
     "paper_universe": ["SPY", "IWM"],
 }
 
@@ -374,6 +377,7 @@ def engine_config() -> Dict[str, Any]:
     cfg["rvol_half_size_tier_enabled"] = cfg.get("rvol_half_size_tier_enabled") is True
     # the one-contract floor also loosens a gate (paper only), so only a literal JSON true turns it on
     cfg["paper_min_one_contract"] = cfg.get("paper_min_one_contract") is True
+    cfg["stop_policy_v2"] = cfg.get("stop_policy_v2") is True
     cfg["paper_universe"] = _pm().universe_symbols(cfg)
     return cfg
 
@@ -1975,10 +1979,22 @@ def arm_time_gates(pe, ticket: dict, rules: dict, meta: dict, bars_5m: List[dict
     # Paper data-collection mode: R21 and the stacked factors were computed above and are logged below;
     # the paper-only floor (default OFF) only stops them sizing a paper entry to 0 contracts.
     pm = _pm()
-    fl = pm.apply_floor(q, q0, pm.flag_from_config(cfg), pm.is_paper_context(getattr(pe, "ALPACA_PAPER_HOST", None), t))
+    paper_ctx = pm.is_paper_context(getattr(pe, "ALPACA_PAPER_HOST", None), t)
+    fl = pm.apply_floor(q, q0, pm.flag_from_config(cfg), paper_ctx)
     factor_sized_qty = fl["factor_sized_qty"]
     if fl["floor_applied"]:
         q = fl["qty"]
+    # Stop policy v2 (paper default, CEO Dec 11 13:17 CT): the $550 per-ticket worst-case cap
+    # (premium x qty x 100) still holds after the floor. Tightening only; never raises a size.
+    worst_case_cap_applied = False
+    if paper_ctx and not _is_stock(t) and pm.stop_policy_v2_from_config(cfg) and q >= 1:
+        c = pm.cap_worst_case(q, t.get("entry"))
+        worst_case_cap_applied = c["cap_applied"]
+        if c["cap_applied"]:
+            q = c["qty"]
+    if q < 1 and worst_case_cap_applied:
+        return {"action": "skip", "ticket": ticket, "kind": "ENTRY_SKIPPED",
+                "why": f"One contract's premium ${float(t.get('entry') or 0) * 100:,.0f} is above the $550 per-ticket worst-case cap; ticket skipped"}
     if q < 1:
         # CIO ruling 7: round down; 0 contracts => SKIP the ticket for this trigger, never a full contract
         return {"action": "skip", "ticket": ticket, "kind": "ENTRY_SKIPPED",
@@ -1991,6 +2007,7 @@ def arm_time_gates(pe, ticket: dict, rules: dict, meta: dict, bars_5m: List[dict
     t["active_rule_factors"] = active_rule_factors(ticket, meta.get("size_factors") or [], meta.get("size_reasons") or [])
     t["factor_sized_qty"] = factor_sized_qty
     t["paper_floor_applied"] = bool(fl["floor_applied"])
+    t["worst_case_cap_applied"] = bool(worst_case_cap_applied)
     return {"action": "submit", "ticket": t, "why": f"{why}; {g45_txt}", "gex45": g45_info}
 
 

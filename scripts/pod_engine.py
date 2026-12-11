@@ -261,7 +261,17 @@ def size_ticket(a, m=None):
     factor_sized_qty = fl["factor_sized_qty"]
     if fl["floor_applied"]:
         qty = fl["qty"]
-    if r_unit and qty < 1:
+    # Stop policy v2 (paper default): $550 per-ticket worst-case cap (premium x qty x 100) holds after the floor.
+    worst_case_cap_applied = False
+    if (instr.startswith("option") and qty >= 1 and pm.load_stop_policy_v2(P("pod", "risk", "limits.json"))
+            and pm.is_paper_context(ALPACA_PAPER_HOST, {"execution_source": "alpaca_paper"})):
+        c = pm.cap_worst_case(qty, entry)
+        worst_case_cap_applied = c["cap_applied"]
+        if worst_case_cap_applied:
+            qty = c["qty"]
+    if worst_case_cap_applied and qty < 1:
+        errors.append("One contract's premium is above the $550 per-ticket worst-case cap — ticket blocked.")
+    elif r_unit and qty < 1:
         errors.append("Position rounds to 0 units at this risk budget — widen budget or tighten structure.")
     allpass = all(c["pass"] for c in checks) and not errors
     t = {

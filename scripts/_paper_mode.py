@@ -73,6 +73,60 @@ def apply_floor(factor_sized_qty: Any, full_qty: Any, enabled: bool, paper: bool
     return {"qty": q, "floor_applied": False, "factor_sized_qty": q}
 
 
+# ------------------------------------------------------------------ stop policy v2 + $550 worst-case cap (paper only)
+PAPER_WORST_CASE_CAP = 550.0   # premium x qty x 100 per ticket (runner4 WORST_CASE_CAP)
+
+
+def stop_policy_v2_from_config(cfg: Optional[dict]) -> bool:
+    """Stop policy v2 is the PAPER default only when paper_engine.stop_policy_v2 is the literal JSON true
+    (CEO approval Dec 11 2026 13:17 CT). Code default is off; live paths never read this."""
+    return isinstance(cfg, dict) and cfg.get("stop_policy_v2") is True
+
+
+def load_stop_policy_v2(limits_path) -> bool:
+    try:
+        doc = json.loads(Path(limits_path).read_text(encoding="utf-8"))
+        sec = doc.get("paper_engine") if isinstance(doc, dict) else None
+        return stop_policy_v2_from_config(sec)
+    except Exception:
+        return False
+
+
+def cap_worst_case(qty: Any, premium: Any, cap: float = PAPER_WORST_CASE_CAP) -> Dict[str, Any]:
+    """Largest qty' <= qty with premium x qty' x 100 <= cap. Never raises a size. If even ONE contract's full
+    premium exceeds the cap, returns 0 (reject) instead of the runner's max(1, ...) which could breach it.
+    Unknown / non-positive premium => 0 (fail closed)."""
+    try:
+        q = int(qty)
+    except Exception:
+        q = 0
+    try:
+        prem = float(premium)
+    except Exception:
+        prem = 0.0
+    if q < 1:
+        return {"qty": max(q, 0) if q >= 0 else 0, "cap_applied": False, "worst_case": 0.0}
+    if not (prem > 0) or prem != prem:
+        return {"qty": 0, "cap_applied": True, "worst_case": None, "why": "premium unknown; fail closed"}
+    max_q = int((cap + 1e-9) // (prem * 100))
+    nq = max(0, min(q, max_q))
+    return {"qty": nq, "cap_applied": nq != q, "worst_case": round(prem * 100 * nq, 2)}
+
+
+def floor_then_cap(factor_sized_qty: Any, full_qty: Any, enabled: bool, paper: bool, premium: Any,
+                  v2: bool) -> Dict[str, Any]:
+    """Paper one-contract floor, then (paper + stop policy v2 only) the $550 worst-case cap."""
+    fl = apply_floor(factor_sized_qty, full_qty, enabled, paper)
+    out = dict(fl)
+    out["worst_case_cap_applied"] = False
+    if paper is True and v2 is True:
+        c = cap_worst_case(fl["qty"], premium)
+        out["qty"] = c["qty"]
+        out["worst_case_cap_applied"] = c["cap_applied"]
+        out["worst_case"] = c.get("worst_case")
+    return out
+
+
 # ------------------------------------------------------------------ universe
 def universe_symbols(cfg: Optional[dict]) -> List[str]:
     u = (cfg or {}).get("paper_universe")

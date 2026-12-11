@@ -346,5 +346,81 @@ class Scorecard(unittest.TestCase):
         self.assertEqual(pm.plain_label("short_gamma_backwardation"), "Short-gamma backwardation")
 
 
+class FloorPlusStopPolicyV2WorstCaseCap(Base):
+    """CEO Dec 11 2026: paper floor ON + stop policy v2 default for paper. The $550 per-ticket worst-case cap
+    (premium x qty x 100) must still hold."""
+
+    def test_code_default_v2_off(self):
+        self.assertIs(rth.ENGINE_DEFAULTS["stop_policy_v2"], False)
+        for v in ("true", 1, "v2", None):
+            self.assertFalse(pm.stop_policy_v2_from_config({"stop_policy_v2": v}), v)
+        self.assertTrue(pm.stop_policy_v2_from_config({"stop_policy_v2": True}))
+
+    def test_helper_grid_never_exceeds_cap(self):
+        prems = [0.05, 0.5, 1.0, 1.83, 2.0, 2.75, 3.0, 4.15, 5.49, 5.50, 5.51, 6.0, 9.17, 12.0]
+        for prem in prems:
+            for full in range(0, 8):
+                for fs in range(0, 8):
+                    r = pm.floor_then_cap(fs, full, True, True, prem, True)
+                    self.assertLessEqual(r["qty"], max(fs, 1 if (fs < 1 and full >= 1) else fs))
+                    self.assertLessEqual(prem * 100 * r["qty"], 550.0 + 1e-9, (prem, fs, full, r))
+                    if prem * 100 > 550.0:
+                        self.assertEqual(r["qty"], 0, (prem, fs, full))
+
+    def test_cap_never_raises_and_fails_closed_on_bad_premium(self):
+        self.assertEqual(pm.cap_worst_case(1, 2.0)["qty"], 1)
+        self.assertEqual(pm.cap_worst_case(5, 2.0)["qty"], 2)      # 3 x $200 = $600 > 550
+        self.assertEqual(pm.cap_worst_case(3, 5.50)["qty"], 1)
+        self.assertEqual(pm.cap_worst_case(3, 5.51)["qty"], 0)
+        for bad in (None, 0, -1, "x"):
+            self.assertEqual(pm.cap_worst_case(2, bad)["qty"], 0, bad)
+
+    def test_not_applied_outside_paper_or_without_v2(self):
+        self.assertEqual(pm.floor_then_cap(3, 3, True, False, 6.0, True)["qty"], 3)
+        self.assertEqual(pm.floor_then_cap(3, 3, True, True, 6.0, False)["qty"], 3)
+
+    def test_engine_floor_plus_v2_respects_cap(self):
+        cfg = {**rth.engine_config(), "paper_min_one_contract": True, "stop_policy_v2": True}
+        g = self.gates(CALL(**ONE), HALF, cfg=cfg)
+        self.assertEqual(g["action"], "submit", g["why"])
+        tk = g["ticket"]
+        self.assertEqual(tk["quantity"], 1)
+        self.assertLessEqual(float(tk["entry"]) * 100 * tk["quantity"], 550.0)
+
+    def test_engine_v2_caps_multi_contract_size(self):
+        cfg = {**rth.engine_config(), "paper_min_one_contract": True, "stop_policy_v2": True}
+        full = {"size_factor": 1.0, "size_factors": [], "size_reasons": []}
+        for q, prem, want in ((4, 3.0, 1), (4, 2.0, 2), (6, 2.0, 2), (3, 4.5, 1)):
+            qt = F.quote(prem - 0.02, prem + 0.02, delta=0.40, gamma=0.02)
+            g = self.gates(CALL(quantity=q, actual_dollar_risk=240.0), full, cfg=cfg, qte=qt)
+            self.assertEqual(g["action"], "submit", g["why"])
+            tk = g["ticket"]
+            self.assertEqual(tk["quantity"], want, (q, prem))
+            self.assertIs(tk["worst_case_cap_applied"], True)
+            self.assertLessEqual(float(tk["entry"]) * 100 * tk["quantity"], 550.0)
+            off = self.gates(CALL(quantity=q, actual_dollar_risk=240.0), full, cfg={**cfg, "stop_policy_v2": False}, qte=qt)
+            self.assertGreaterEqual(off["ticket"]["quantity"], tk["quantity"])   # cap only tightens
+
+    def test_engine_v2_floor_rejects_when_one_contract_exceeds_cap(self):
+        cfg = {**rth.engine_config(), "paper_min_one_contract": True, "stop_policy_v2": True}
+        g = self.gates(CALL(quantity=2, actual_dollar_risk=240.0), HALF, cfg=cfg,
+                       qte=F.quote(5.98, 6.02, delta=0.40, gamma=0.02))
+        self.assertEqual(g["action"], "skip", g["why"])
+        self.assertIn("$550", g["why"])
+
+    def test_engine_v2_off_unchanged(self):
+        cfg = {**rth.engine_config(), "paper_min_one_contract": True}
+        g = self.gates(CALL(**ONE), HALF, cfg=cfg)
+        self.assertEqual((g["action"], g["ticket"]["quantity"]), ("submit", 1), g["why"])
+        self.assertIs(g["ticket"]["worst_case_cap_applied"], False)
+
+    def test_engine_live_host_not_touched_by_v2_cap(self):
+        cfg = {**rth.engine_config(), "paper_min_one_contract": True, "stop_policy_v2": True}
+        g = self.gates(CALL(quantity=4, actual_dollar_risk=240.0), {"size_factor": 1.0, "size_factors": [], "size_reasons": []},
+                       host="https://api.alpaca.markets", cfg=cfg)
+        if g["action"] == "submit":
+            self.assertIs(g["ticket"]["worst_case_cap_applied"], False)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
