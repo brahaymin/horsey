@@ -331,6 +331,15 @@ def main():
         "EXIT_SKIPPED_NOT_LONG": "Exit skipped: no position",
         "RECON_MISMATCH": "Position check mismatch",
         "RUNNER_KILLED": "Runner stopped by kill switch",
+        "TICKET_SKIPPED_NO_FIT": "Ticket skipped (does not fit as written)",
+        "TICKET_SWAP_REFUSED": "Contract change refused",
+        "ENTRY_REFUSED_PRE_TRIGGER": "Entry refused (trigger not met on a closed 5-minute bar)",
+        "ENTRY_REFUSED_INTRABAR_TRIGGER": "Entry refused (needs a closed 5-minute bar)",
+        "ENTRY_REFUSED_TERMINAL_TICKET": "Entry refused (ticket already finished)",
+        "ENTRY_REFUSED_FALLBACK": "Fallback entry refused",
+        "TICKET_EXPIRED": "Ticket expired",
+        "TICKET_DISARMED": "Ticket disarmed",
+        "ENTRY_AUDIT_VIOLATION": "Entry timing check failed",
     }
     activity = []
     for e in log:

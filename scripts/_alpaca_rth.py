@@ -59,6 +59,24 @@ def _ro():
     return _RO_MOD
 
 
+_TI_MOD = None
+
+
+def _ti():
+    """Shared ticket-integrity invariants (scripts/_ticket_integrity.py): no contract swaps, entries only on a completed
+    5m close, disarmed/expired is terminal. Loaded from this file's own folder."""
+    global _TI_MOD
+    if _TI_MOD is None:
+        import importlib.util
+        _p = Path(__file__).resolve().parent / "_ticket_integrity.py"
+        spec = importlib.util.spec_from_file_location("_ticket_integrity", str(_p))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules.setdefault("_ticket_integrity", mod)
+        spec.loader.exec_module(mod)
+        _TI_MOD = mod
+    return _TI_MOD
+
+
 def _paper_request(pe):
     """Broker I/O for the guard, bound to the PAPER host only."""
     def request(method, path, params=None, body=None):
@@ -1802,6 +1820,12 @@ def submit_ticket(pe, ticket: dict, reason: str, or_info: dict, events_doc: dict
     else:
         occ, strike, limit = resolve_occ(pe, ticket)
         side_word = "BUY"
+        _same = _ti().check_same_contract(ticket, occ)      # invariant: the order is for exactly the ticket's own contract
+        if not _same.ok:
+            append_event(events_doc, _same.code, tid, f"Entry refused, contract does not match the ticket: {tid}", _same.reason,
+                         severity="neg", symbol=occ)
+            print(f"[alpaca_rth] submit refused {tid}: {_same.reason}", file=sys.stderr)
+            return {"mode": "blocked", "submitted": False, "reason": _same.reason, "occ": occ}
     if not force_sim and _ro().is_killed():
         print(f"[alpaca_rth] submit held {tid}: runner kill flag is set", file=sys.stderr)
         return {"mode": "blocked", "submitted": False, "reason": "runner kill flag is set (no orders while a manual close is in progress)", "occ": occ}
@@ -3037,6 +3061,7 @@ def alpaca_rth_tick(pe, force_sim: bool = False, push_if_changed: bool = False,
 
         # Real RTH trigger — arm-time gates, then submit (unless force_sim)
         try:
+            _ticket0 = dict(ticket)      # the ticket as written: its contract can never change between here and the order
             g = arm_time_gates(pe, ticket, rules, meta, bars, now, events_doc, force_sim, latest_doc, cfg)
             sym = ((ticket.get("alpaca_paper_payload") or {}).get("order") or {}).get("symbol") or ticket.get("symbol") or ""
             if g["action"] == "hold":
@@ -3099,6 +3124,23 @@ def alpaca_rth_tick(pe, force_sim: bool = False, push_if_changed: bool = False,
                 append_event(events_doc, "PAPER_FLOOR_APPLIED", tid, f"Paper one-contract minimum used: {tid}",
                              f"Strict factor size would have been {ticket.get('factor_sized_qty')}; paper entry sized to {ticket.get('quantity')}",
                              "warn", ticket.get("symbol") or "")
+            _gate = _ti().engine_pre_submit(tid=tid, original=_ticket0, final=ticket, trigger_bar_ct=meta.get("trigger_bar_ct"),
+                                            completed_bars=completed_bars(bars, now), now=now, ct_tz=CT)
+            if not _gate.ok:
+                if _gate.code == _ti().EV_SWAP_REFUSED:
+                    # a ticket that does not fit is skipped and expired, never rewritten
+                    if force_sim:
+                        append_event(events_doc, _ti().EV_SKIPPED_NO_FIT, tid, f"[SIM] Ticket would be skipped, no fit: {tid}", _gate.reason, "warn", sym)
+                    else:
+                        rewrite_blotter_ticket(tid, lambda t, _w=_gate.reason: {**t, "status": "expired_paper", "skip_reason": _w,
+                                                                             "skip_reason_plain": "Skipped: the ticket could not be traded exactly as written",
+                                                                             "skipped_ct": _iso_ct()})
+                        append_event(events_doc, _ti().EV_SKIPPED_NO_FIT, tid, f"Ticket skipped, no fit: {tid}", _gate.reason, "neg", sym)
+                else:
+                    _log_once(events_doc, _gate.code, tid, f"Entry refused: {tid}", _gate.reason, sym, "warn")
+                changed = True
+                result["actions"].append(f"refused:{_gate.code}:{tid}:{_gate.reason}")
+                continue
             sub = submit_ticket(pe, ticket, reason, or_info, events_doc, force_sim=force_sim)
             changed = True
             result["actions"].append({"submit": sub, "reason": reason, "meta": meta})
