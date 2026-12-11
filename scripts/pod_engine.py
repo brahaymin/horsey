@@ -175,6 +175,21 @@ def wall_check_5(ref, m, now=None):
                                        "no_mans_land": [round(lo + 0.3 * w, 2), round(hi - 0.3 * w, 2)]}}
 
 
+_PM = None
+
+
+def _pm():
+    """Lazy-load scripts/_paper_mode.py (pure helpers) that sits next to this file."""
+    global _PM
+    if _PM is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_paper_mode", os.path.join(os.path.dirname(os.path.abspath(__file__)), "_paper_mode.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _PM = mod
+    return _PM
+
+
 def size_ticket(a, m=None):
     m = m or market()
     errors, checks = [], []
@@ -224,6 +239,10 @@ def size_ticket(a, m=None):
     ref = a.underlying if a.underlying is not None else (
         entry if instr == "stock" and a.symbol.upper() == "SPY" else (m.get("spy_live") or m.get("spy")))
     c5 = wall_check_5(ref, m)
+    if _pm().feed_pending(a.symbol):
+        # paper universe name with no wall feed (IWM): the walls in market() are SPY's, so this check cannot
+        # honestly pass. Fail closed until an IWM wall feed exists (_paper_mode.FEED_READY).
+        c5 = {"pass": False, "value": {"ref": ref, "reason": f"{a.symbol.upper()} 0DTE wall data not available (SPY-only feed); fail closed"}}
     checks.append({"id": 5, "name": "Not mid-range no-man's-land vs live 0DTE walls", "pass": c5["pass"],
                    "value": c5["value"]})
 
@@ -232,6 +251,16 @@ def size_ticket(a, m=None):
 
     dollar_risk = a.equity * eff / 100.0
     qty = int(math.floor(dollar_risk / (r_unit * mult))) if r_unit else 0
+    # Paper data-collection mode: the throttle above (VIX > 25 / drawdown halving) is computed and logged either way;
+    # the paper-only one-contract floor (default OFF) only stops it from sizing an option to 0 when the unthrottled
+    # budget would have bought at least one contract. A budget that cannot buy a contract stays BLOCKED.
+    full_qty = int(math.floor((a.equity * min(req, cap) / 100.0) / (r_unit * mult))) if r_unit else 0
+    pm = _pm()
+    fl = pm.apply_floor(qty, full_qty, pm.load_flag(P("pod", "risk", "limits.json")) and instr.startswith("option"),
+                        pm.is_paper_context(ALPACA_PAPER_HOST, {"execution_source": "alpaca_paper"}))
+    factor_sized_qty = fl["factor_sized_qty"]
+    if fl["floor_applied"]:
+        qty = fl["qty"]
     if r_unit and qty < 1:
         errors.append("Position rounds to 0 units at this risk budget — widen budget or tighten structure.")
     allpass = all(c["pass"] for c in checks) and not errors
@@ -247,6 +276,8 @@ def size_ticket(a, m=None):
                         "scale_plan": "50% at T1, trail stop to entry, 50% at T2"},
         "time_stop": a.time_stop, "vix_at_ticket": vix, "regime_tags": classify_regime(m),
         "firewall": checks, "errors": errors, "verdict": "APPROVED_FOR_STAGING" if allpass else "BLOCKED",
+        "factor_sized_qty": factor_sized_qty, "paper_floor_applied": bool(fl["floor_applied"]),
+        "active_rule_factors": ([{"factor": "Volatility / drawdown size throttle", "multiplier": 0.5, "detail": ", ".join(throttle)}] if throttle else []),
     }
     return t
 

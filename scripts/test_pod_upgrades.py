@@ -57,6 +57,7 @@ class TestPodUpgrades(unittest.TestCase):
         write_fixture_pod(self.td)
         (self.td / "scripts").mkdir()
         shutil.copy2(ROOT / "scripts" / "_pod_governance.py", self.td / "scripts" / "_pod_governance.py")
+        shutil.copy2(ROOT / "scripts" / "_paper_mode.py", self.td / "scripts" / "_paper_mode.py")
         os.environ["HORSEY_ROOT"] = str(self.td)
         # reload module fresh
         import importlib

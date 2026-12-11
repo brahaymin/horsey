@@ -403,6 +403,27 @@ def collect_state_files() -> dict:
         else:
             add_text(rel, p)
 
+    # Paper scorecard (data-collection mode): recomputed at build time so the week rolls over on its own.
+    # Pure function over the local trades log; never fatal, never reads or writes anything else.
+    try:
+        import importlib.util as _ilu
+        from zoneinfo import ZoneInfo as _ZI
+        _sp = _ilu.spec_from_file_location("_paper_mode", str(Path(__file__).resolve().parent / "_paper_mode.py"))
+        _pm = _ilu.module_from_spec(_sp); _sp.loader.exec_module(_pm)
+        _tp = ROOT / "pod" / "track_record" / "trades.jsonl"
+        _rows = []
+        if _tp.exists():
+            for _ln in _tp.read_text(encoding="utf-8").splitlines():
+                if _ln.strip():
+                    try:
+                        _rows.append(json.loads(_ln))
+                    except Exception:
+                        pass
+        files["pod/track_record/paper_scorecard.json"] = _pm.build_scorecard(
+            _rows, datetime.now(_ZI("America/Chicago")), _pm.load_flag(ROOT / "pod" / "risk" / "limits.json"))
+    except Exception as _e:
+        print(f"paper scorecard skipped: {_e}", file=sys.stderr)
+
     # Alias pod/state.json ← latest_pod_state if missing
     if "pod/state.json" not in files and "pod/signals/latest_pod_state.json" in files:
         files["pod/state.json"] = files["pod/signals/latest_pod_state.json"]
@@ -445,7 +466,14 @@ def collect_state_files() -> dict:
         if _dp.exists():
             _sp2 = _ilu2.spec_from_file_location("_pod_desk_display", str(_dp))
             _pd = _ilu2.module_from_spec(_sp2); _sp2.loader.exec_module(_pd)
-            files["pod/pod_desk_today.json"] = _pd.build()
+            _desk = _pd.build()
+            files["pod/pod_desk_today.json"] = _desk
+            # Also carry it inside the paper execution events the Pod Desk already loads,
+            # so the panel needs no extra request (no 404 noise when the file is absent).
+            _ev = files.get("pod/paper_execution_events.json")
+            if isinstance(_ev, dict) and isinstance(_desk, dict):
+                _ev = dict(_ev); _ev["pod_desk_today"] = _desk
+                files["pod/paper_execution_events.json"] = _ev
     except Exception as _e2:
         print(f"pod desk display skipped: {_e2}", file=sys.stderr)
 

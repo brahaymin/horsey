@@ -41,6 +41,7 @@ RULES = TRACK / "rules_registry.json"
 TRADES = TRACK / "trades.jsonl"
 ARMED_Q = TRACK / "armed_rules_queue.json"
 WEEKLY_JSON = TRACK / "weekly_summary.json"
+SCORECARD_JSON = TRACK / "paper_scorecard.json"
 WEEKLY_MD = TRACK / "weekly_summary.md"
 CEO_Q = POD / "ceo_questions.json"
 CEO_D = POD / "ceo_decisions" / "latest_decisions.json"
@@ -503,6 +504,26 @@ def ensure_armed_queue() -> dict:
     return doc
 
 
+_PM = None
+
+
+def _pm():
+    """Lazy-load scripts/_paper_mode.py (pure helpers) that sits next to this file."""
+    global _PM
+    if _PM is None:
+        import importlib.util
+        sp = importlib.util.spec_from_file_location("_paper_mode", str(Path(__file__).resolve().parent / "_paper_mode.py"))
+        m = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(m)
+        _PM = m
+    return _PM
+
+
+def _real_paper_fill(ticket: dict) -> bool:
+    """Evidence of a real Alpaca paper fill on the ticket (never a rule simulation)."""
+    return bool(ticket.get("alpaca_order_id") or ticket.get("alpaca_filled_ct") or ticket.get("alpaca_fill_qty"))
+
+
 def log_track_trade(ticket_id: str, review: dict, ticket: Optional[dict] = None) -> Optional[dict]:
     ticket = ticket or blotter_ticket(ticket_id) or {}
     sid = review.get("originating_specialist_id") or ticket.get("strategy_agent")
@@ -548,6 +569,19 @@ def log_track_trade(ticket_id: str, review: dict, ticket: Optional[dict] = None)
         "outcome": outcome,
         "exit_reason": review.get("exit_reason"),
     }
+    if rec["execution_source"] == "alpaca_paper" and _real_paper_fill(ticket):
+        # Paper data-collection mode: tag real paper fills only (simulations stay untagged).
+        try:
+            tg = _pm().trade_tags({**ticket, "rule_id": rec["rule_id"], "trigger_written": rec["trigger_written"]},
+                                  rec["specialist_name"])
+            fq = ticket.get("factor_sized_qty")
+            rec.update(tg)
+            rec["actual_qty"] = rec["qty"]
+            rec["r_multiple"] = rec["realized_r"]
+            rec["factor_sized_qty"] = fq if fq is not None else rec["qty"]
+            rec["paper_floor_applied"] = ticket.get("paper_floor_applied") is True
+        except Exception:
+            pass  # tagging never blocks the trade log (the row stays untagged)
     ajl(TRADES, rec)
     return rec
 
@@ -594,6 +628,14 @@ def _metrics(trades: List[dict]) -> dict:
     }
 
 
+def rebuild_paper_scorecard(trades: Optional[List[dict]] = None, now: Optional[datetime] = None) -> dict:
+    """Weekly + all-time paper scorecard (by setup, regime, specialist; actual vs strict factor-sized R)."""
+    trades = rjl(TRADES) if trades is None else trades
+    doc = _pm().build_scorecard(trades, now or now_ct())
+    wj(SCORECARD_JSON, doc)
+    return doc
+
+
 def rebuild_weekly_summary() -> dict:
     trades = rjl(TRADES)
     now = now_ct()
@@ -630,6 +672,10 @@ def rebuild_weekly_summary() -> dict:
         "disclaimer": DISCLAIMER,
     }
     wj(WEEKLY_JSON, doc)
+    try:
+        rebuild_paper_scorecard(trades, now)
+    except Exception:
+        pass  # the scorecard never blocks the track record
     lines = [
         f"# Rule-Based Paper Track Record — week of {week_start.date()}",
         "",

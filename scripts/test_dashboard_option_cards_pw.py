@@ -81,6 +81,7 @@ def build_site(tmp: Path):
         "memos_index.json": {"memos": []}, "ceo_questions.json": {"questions": []},
         "ceo_decisions/latest_decisions.json": {}, "reviews/reviews_index.json": {"reviews": []},
         "track_record/weekly_summary.json": {},
+        "track_record/paper_scorecard.json": {"week": {"tagged": 0}, "all": {"tagged": 0}},
         "alpaca_last_dry_run.json": {"status": "none"},
     }
     for rel, obj in files.items():

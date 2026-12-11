@@ -337,7 +337,26 @@ ENGINE_DEFAULTS: Dict[str, Any] = {
     "option_quote_max_age_sec": 180,
     "option_max_spread_pct": 5.0,
     "reclaim_margin": 0.50,
+    # Dec 11 2026 paper data-collection mode. Default OFF; only a literal JSON true enables it (CEO approval is
+    # recorded next to the flag in the local limits file). PAPER ONLY: see scripts/_paper_mode.py.
+    "paper_min_one_contract": False,
+    "paper_universe": ["SPY", "IWM"],
 }
+
+
+_PM = None
+
+
+def _pm():
+    """Lazy-load scripts/_paper_mode.py (pure helpers) next to this file."""
+    global _PM
+    if _PM is None:
+        import importlib.util as _ilu
+        sp = _ilu.spec_from_file_location("_paper_mode", str(Path(__file__).resolve().parent / "_paper_mode.py"))
+        m = _ilu.module_from_spec(sp)
+        sp.loader.exec_module(m)
+        _PM = m
+    return _PM
 
 
 def engine_config() -> Dict[str, Any]:
@@ -353,6 +372,9 @@ def engine_config() -> Dict[str, Any]:
         pass
     # the half tier loosens the old gate, so only a literal JSON true turns it on
     cfg["rvol_half_size_tier_enabled"] = cfg.get("rvol_half_size_tier_enabled") is True
+    # the one-contract floor also loosens a gate (paper only), so only a literal JSON true turns it on
+    cfg["paper_min_one_contract"] = cfg.get("paper_min_one_contract") is True
+    cfg["paper_universe"] = _pm().universe_symbols(cfg)
     return cfg
 
 
@@ -1850,6 +1872,20 @@ def staged_size_factors(ticket: dict) -> Tuple[List[float], bool]:
     return pre, c3
 
 
+def active_rule_factors(ticket: dict, factors: List[float], reasons: List[str]) -> List[Dict[str, Any]]:
+    """Names and multipliers of every size factor that applied: the ones the card staged, then the engine's own."""
+    import re as _re
+    pm = _pm()
+    out = []
+    staged = {k: ticket.get(k) for k in ("size_factors_applied", "size_factors_applied_reasons") if ticket.get(k) is not None}
+    if staged:
+        out += [x for x in pm.derive_active_factors(staged) if x.get("factor") != "unknown"]
+    for i, f in enumerate(factors or []):
+        r = str(reasons[i]) if i < len(reasons or []) else "size factor"
+        out.append({"factor": _re.sub(r"\s*\(.*$", "", r).strip() or "size factor", "multiplier": f, "detail": r[:160]})
+    return out
+
+
 def arm_time_gates(pe, ticket: dict, rules: dict, meta: dict, bars_5m: List[dict], now: datetime,
                    events_doc: dict, force_sim: bool, latest_doc: Optional[dict] = None,
                    cfg: Optional[dict] = None) -> Dict[str, Any]:
@@ -1936,6 +1972,13 @@ def arm_time_gates(pe, ticket: dict, rules: dict, meta: dict, bars_5m: List[dict
     factor = float(meta.get("size_factor") or 1.0)
     q0 = int(t.get("quantity") or 0)
     q = int(q0 * factor) if factor < 1.0 else q0
+    # Paper data-collection mode: R21 and the stacked factors were computed above and are logged below;
+    # the paper-only floor (default OFF) only stops them sizing a paper entry to 0 contracts.
+    pm = _pm()
+    fl = pm.apply_floor(q, q0, pm.flag_from_config(cfg), pm.is_paper_context(getattr(pe, "ALPACA_PAPER_HOST", None), t))
+    factor_sized_qty = fl["factor_sized_qty"]
+    if fl["floor_applied"]:
+        q = fl["qty"]
     if q < 1:
         # CIO ruling 7: round down; 0 contracts => SKIP the ticket for this trigger, never a full contract
         return {"action": "skip", "ticket": ticket, "kind": "ENTRY_SKIPPED",
@@ -1945,6 +1988,9 @@ def arm_time_gates(pe, ticket: dict, rules: dict, meta: dict, bars_5m: List[dict
     t["size_factor_vs_base"] = meta.get("size_factor_vs_base", factor)
     t["size_reasons"] = meta.get("size_reasons") or []
     t["actual_dollar_risk"] = round(abs(float(t["entry"]) - float(t["stop"])) * q * mult, 2)
+    t["active_rule_factors"] = active_rule_factors(ticket, meta.get("size_factors") or [], meta.get("size_reasons") or [])
+    t["factor_sized_qty"] = factor_sized_qty
+    t["paper_floor_applied"] = bool(fl["floor_applied"])
     return {"action": "submit", "ticket": t, "why": f"{why}; {g45_txt}", "gex45": g45_info}
 
 
@@ -2844,6 +2890,7 @@ def alpaca_rth_tick(pe, force_sim: bool = False, push_if_changed: bool = False,
         print(f"[alpaca_rth] WARNING {fed_warn}", file=sys.stderr)
     result["engine"] = {"earliest_entry_ct": "%02d:%02d" % earliest_entry(cfg),
                         "rvol_half_size_tier_enabled": cfg["rvol_half_size_tier_enabled"],
+                        "paper_min_one_contract": cfg["paper_min_one_contract"],
                         "fed_blackout": fed_why or None}
     events_doc["status"] = "watching" if market_openish else "force_sim"
     events_doc["rth"] = {
@@ -2870,6 +2917,14 @@ def alpaca_rth_tick(pe, force_sim: bool = False, push_if_changed: bool = False,
         target = ticket.get("session_target")
         if target and target != now.strftime("%Y-%m-%d") and not force_sim:
             result["actions"].append(f"skip:{tid}:session_target={target}")
+            continue
+
+        # paper universe (SPY, IWM): IWM has no bars / RVOL / wall feed in this engine yet => held, fail closed
+        ug = _pm().universe_gate(ticket, cfg, now.date())
+        if not ug["ok"]:
+            _log_once(events_doc, "UNIVERSE_HELD", tid, f"Entry held: {tid}", ug["why"],
+                      symbol=(ticket.get("symbol") or ""), severity="warn")
+            result["actions"].append(f"hold:{ug['code']}:{tid}:{ug['why']}")
             continue
 
         dup, why = already_submitted(pe, ticket, events_doc)
@@ -3016,12 +3071,17 @@ def alpaca_rth_tick(pe, force_sim: bool = False, push_if_changed: bool = False,
                 _new = ticket
                 rewrite_blotter_ticket(tid, lambda t, _n=_new: {**t, **{k: _n[k] for k in _n if k.startswith("staged_") or k in (
                     "entry", "stop", "target1", "target2", "quantity", "actual_dollar_risk", "oco_bracket",
-                    "arm_reprice", "size_factor", "size_factor_vs_base", "size_reasons", "gex45_check")}})
+                    "arm_reprice", "size_factor", "size_factor_vs_base", "size_reasons", "gex45_check",
+                    "active_rule_factors", "factor_sized_qty", "paper_floor_applied")}})
             if (not force_sim and _tag(ticket, "leg_type") == "continuation" and not ticket.get("r10_trigger_bar_ct")
                     and meta.get("trigger_bar_ct")):
                 # R10: remember the bar that fired the entry, so a later zero-gamma cross can pull the working order
                 rewrite_blotter_ticket(tid, lambda t, _c=meta["trigger_bar_ct"]: {**t, "r10_trigger_bar_ct": _c})
                 ticket = {**ticket, "r10_trigger_bar_ct": meta["trigger_bar_ct"]}
+            if ticket.get("paper_floor_applied") and not force_sim:
+                append_event(events_doc, "PAPER_FLOOR_APPLIED", tid, f"Paper one-contract minimum used: {tid}",
+                             f"Strict factor size would have been {ticket.get('factor_sized_qty')}; paper entry sized to {ticket.get('quantity')}",
+                             "warn", ticket.get("symbol") or "")
             sub = submit_ticket(pe, ticket, reason, or_info, events_doc, force_sim=force_sim)
             changed = True
             result["actions"].append({"submit": sub, "reason": reason, "meta": meta})
