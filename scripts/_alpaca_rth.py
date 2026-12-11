@@ -42,6 +42,54 @@ def _gov_close(ticket_id, exit_price, kind, opened_ct=None, notes=None):
         if notes is not None:
             notes.append(f"gov_close_warn:{ticket_id}:{e}")
 
+_RO_MOD = None
+
+
+def _ro():
+    """Shared reduce-only guard / kill flag (scripts/_reduce_only.py), loaded from this file's own folder."""
+    global _RO_MOD
+    if _RO_MOD is None:
+        import importlib.util
+        _p = Path(__file__).resolve().parent / "_reduce_only.py"
+        spec = importlib.util.spec_from_file_location("_reduce_only", str(_p))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules.setdefault("_reduce_only", mod)
+        spec.loader.exec_module(mod)
+        _RO_MOD = mod
+    return _RO_MOD
+
+
+def _paper_request(pe):
+    """Broker I/O for the guard, bound to the PAPER host only."""
+    def request(method, path, params=None, body=None):
+        return pe.alpaca_request(method, pe.ALPACA_PAPER_HOST, path, body=body, params=params)
+    return request
+
+
+_GUARD_HEADLINES = {
+    "EXIT_SKIPPED_NOT_LONG": "Exit skipped: no open position left at the broker",
+    "EXIT_SKIPPED_PENDING_SELL": "Exit held: working exit orders already cover the position",
+    "EXIT_SKIPPED_BROKER_READ_FAILED": "Exit held: broker position could not be read, will retry",
+    "EXIT_SKIPPED_KILLED": "Exit held: runner kill switch is on, no orders placed",
+    "EXIT_QTY_REDUCED": "Exit size reduced to the live broker position",
+    "EXIT_PENDING_CANCELLED": "Working exit orders replaced before the new exit",
+}
+
+
+def guarded_close_order(pe, occ: str, qty, exit_side: str, build_order, events_doc: dict, tid: str,
+                        cancel_pending: bool = True) -> dict:
+    """Reduce-only close/scale-out order for one contract (see _reduce_only.guarded_exit). Never opens a short,
+    never sends when the kill flag is set or the broker read fails. Guard events are logged once per distinct detail."""
+    def _log(ev, **kw):
+        kw.pop("tag", None)
+        kw.pop("sym", None)
+        parts = ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in kw.items() if k != "flag" and v not in (None, ""))
+        _log_once(events_doc, ev, tid, _GUARD_HEADLINES.get(ev, ev) + f": {occ}", parts or "-", occ,
+                  severity="warn")
+    return _ro().guarded_exit(_paper_request(pe), occ, qty, exit_side=exit_side, build_order=build_order,
+                              log=_log, tag=tid, cancel_pending=cancel_pending)
+
+
 DONE_STATUSES = {
     "submitted_paper", "filled_paper", "closed_paper", "invalidated_paper", "expired_paper",
     "cancelled_paper", "voided_paper", "skipped_paper",
@@ -1728,6 +1776,9 @@ def submit_ticket(pe, ticket: dict, reason: str, or_info: dict, events_doc: dict
     else:
         occ, strike, limit = resolve_occ(pe, ticket)
         side_word = "BUY"
+    if not force_sim and _ro().is_killed():
+        print(f"[alpaca_rth] submit held {tid}: runner kill flag is set", file=sys.stderr)
+        return {"mode": "blocked", "submitted": False, "reason": "runner kill flag is set (no orders while a manual close is in progress)", "occ": occ}
     ok, risk_why = submit_risk_check(ticket)
     if not ok:
         # Stays unsubmitted (status unchanged); reason logged once per distinct reason.
@@ -2213,33 +2264,57 @@ def manage_open_positions(pe, events_doc: dict, or_info: dict, bars_5m: List[dic
                 notes.append(f"sim:{kind}:{tid}")
                 return
             try:
-                # cancel open orders for this symbol only (bracket legs / child orders)
+                exit_side = "sell" if direction == "long" else "buy"
+                if _ro().is_killed():
+                    notes.append(f"exit_held_killed:{tid}")
+                    return
+                # entry-side leftovers (bracket legs / child orders) for this contract only; the guard itself
+                # cancels and re-checks working EXIT-side orders so open exits + this exit never exceed the live qty
                 open_orders = pe.alpaca_request(
                     "GET", pe.ALPACA_PAPER_HOST, "/v2/orders",
                     params={"status": "open", "limit": ORDER_SCAN_LIMIT, "symbols": occ},
                 ) or []
                 for o in open_orders:
-                    if o.get("symbol") == occ:
+                    if o.get("symbol") == occ and str(o.get("side") or "").lower() != exit_side:
                         try:
                             pe.alpaca_request("DELETE", pe.ALPACA_PAPER_HOST, f"/v2/orders/{o['id']}")
                         except Exception:
                             pass
-                exit_side = "sell" if direction == "long" else "buy"
                 if stock:
                     lim = round(mark * (0.998 if exit_side == "sell" else 1.002), 2) if mark else None
                 else:
                     lim = max(0.01, round(mark * 0.95, 2)) if mark else None
-                body = {
-                    "symbol": occ,
-                    "qty": str(int(qty)),
-                    "side": exit_side,
-                    "type": "limit" if lim else "market",
-                    "time_in_force": "day",
-                    "client_order_id": f"horsey-exit-{tid}-{kind}"[:48],
-                }
-                if lim:
-                    body["limit_price"] = f"{lim:.2f}"
-                pe.alpaca_request("POST", pe.ALPACA_PAPER_HOST, "/v2/orders", body=body)
+
+                def _build(q, _lim=lim):
+                    body = {
+                        "symbol": occ,
+                        "qty": str(int(q)),
+                        "side": exit_side,
+                        "type": "limit" if _lim else "market",
+                        "time_in_force": "day",
+                        "client_order_id": f"horsey-exit-{tid}-{kind}"[:48],
+                    }
+                    if _lim:
+                        body["limit_price"] = f"{_lim:.2f}"
+                    return body
+
+                g = guarded_close_order(pe, occ, qty, exit_side, _build, events_doc, tid, cancel_pending=True)
+                if g["action"] == "not_long":
+                    # broker already flat (manual close): nothing sent; mark the ticket closed
+                    append_event(events_doc, "EXIT_SKIPPED_NOT_LONG", tid,
+                                 f"Position already closed at the broker: {occ}",
+                                 f"{kind} fired but no live position was left; nothing was sent", "warn", occ)
+                    rewrite_blotter_ticket(tid, lambda t: {**t, "status": "closed_paper",
+                                                           "alpaca_exit_kind": "EXIT_SKIPPED_NOT_LONG",
+                                                           "alpaca_exit_ct": _iso_ct()})
+                    _gov_close(tid, mark or entry or 0, "MANUAL_CLOSE_DETECTED", ticket.get("alpaca_filled_ct"), notes)
+                    notes.append(f"EXIT_SKIPPED_NOT_LONG:{tid}")
+                    return
+                if g["action"] != "sent":
+                    notes.append(f"exit_held_{g['action']}:{tid}")
+                    return
+                if g.get("qty") != int(qty):
+                    detail = f"{detail} (sold {g['qty']} of {int(qty)}: live broker position)"
                 append_event(events_doc, kind, tid, headline, detail, "neg" if "STOP" in kind or "TIME" in kind or "EOD" in kind else "pos", occ)
                 rewrite_blotter_ticket(tid, lambda t: {**t, "status": "closed_paper", "alpaca_exit_kind": kind, "alpaca_exit_ct": _iso_ct()})
                 _gov_close(tid, mark or entry or 0, kind, ticket.get("alpaca_filled_ct"), notes)
@@ -2265,16 +2340,22 @@ def manage_open_positions(pe, events_doc: dict, or_info: dict, bars_5m: List[dic
                 else:
                     sell_qty = max(1, int(qty // 2))
                     try:
-                        pe.alpaca_request("POST", pe.ALPACA_PAPER_HOST, "/v2/orders", body={
-                            "symbol": occ, "qty": str(sell_qty), "side": "sell", "type": "limit",
-                            "time_in_force": "day", "limit_price": f"{max(t1, mark):.2f}",
-                            "client_order_id": f"horsey-t1-{tid}"[:48],
-                        })
-                        append_event(events_doc, "TARGET1_SCALED", tid,
-                                     f"TARGET1 SCALED: sold {sell_qty}× {occ} @ ≥${t1}",
-                                     f"T1 limit order placed ({prog_txt}); remaining stop moves to breakeven (entry {entry}) once T1 fills",
-                                     "pos", occ)
-                        notes.append(f"T1:{tid}")
+                        g = guarded_close_order(
+                            pe, occ, sell_qty, "sell",
+                            lambda q: {
+                                "symbol": occ, "qty": str(int(q)), "side": "sell", "type": "limit",
+                                "time_in_force": "day", "limit_price": f"{max(t1, mark):.2f}",
+                                "client_order_id": f"horsey-t1-{tid}"[:48],
+                            }, events_doc, tid, cancel_pending=False)
+                        if g["action"] != "sent":
+                            notes.append(f"T1_held_{g['action']}:{tid}")
+                        else:
+                            sell_qty = g["qty"]
+                            append_event(events_doc, "TARGET1_SCALED", tid,
+                                         f"TARGET1 SCALED: sold {sell_qty}× {occ} @ ≥${t1}",
+                                         f"T1 limit order placed ({prog_txt}); remaining stop moves to breakeven (entry {entry}) once T1 fills",
+                                         "pos", occ)
+                            notes.append(f"T1:{tid}")
                     except Exception as e:
                         notes.append(f"T1_fail:{e}")
 
