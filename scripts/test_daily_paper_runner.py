@@ -1,0 +1,763 @@
+#!/usr/bin/env python3
+"""Tests for scripts/daily_paper_runner.py (+ _composite, _regime_inputs, _strategies, daily_paper_replay).
+
+Everything runs against in-memory fakes in a temp folder: no network, no broker, no real pod/ files, and the real
+pod/runner_control/KILL is never read (each runner gets its own sandbox root). Covers: checkpoints and event triggers,
+gates, no wake when nothing changed, the kill flag halting all orders, restart safety, per-symbol routing, the time
+window, two-leg reduce-only exits, caps, ticket integrity (no swaps / no pre-trigger entries) and the replay harness.
+"""
+import json
+import math
+import os
+import sys
+import tempfile
+import unittest
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import _composite as C            # noqa: E402
+import _regime_inputs as RI       # noqa: E402
+import _runner_fallbacks as FB    # noqa: E402
+import _strategies as S           # noqa: E402
+import _ticket_integrity as TI    # noqa: E402
+import daily_paper_replay as DR   # noqa: E402
+import daily_paper_runner as D    # noqa: E402
+
+CT = C.CT
+DAY = date(2026, 12, 16)          # a Wednesday: not a Fed day, not month-end
+
+
+def ct(h, m, s=5, day=DAY):
+    return datetime(day.year, day.month, day.day, h, m, s, tzinfo=CT)
+
+
+class FakeData:
+    """Synthetic session. price(sym, minute_index) drives 1-minute bars; option mids are a simple smooth function of
+    the underlying so spreads have positive value. Records which symbols were asked for (routing test)."""
+
+    def __init__(self, path=None, iwm_path=None, walls=None, gex=-1e8, vol=(20.0, 21.0), tickets=None, quotes_ok=True,
+                 iwm_ok=True):
+        self.path = path or (lambda i: 700.0 + 0.04 * i)
+        self.iwm_path = iwm_path or (lambda i: 265.0 + 0.01 * i)
+        self._walls = walls or {}
+        self.gex = gex; self.vol = vol; self._tickets = tickets or []; self.quotes_ok = quotes_ok; self.iwm_ok = iwm_ok
+        self.asked = []
+        self.quote_override = {}
+
+    def px(self, sym, now):
+        i = int((now - ct(8, 30, 0)).total_seconds() // 60) - 1
+        i = max(i, 0)
+        return (self.path if sym == "SPY" else self.iwm_path)(i)
+
+    def bars(self, sym, tf, now):
+        self.asked.append(sym)
+        if sym == "IWM" and not self.iwm_ok:
+            return []
+        f = self.path if sym == "SPY" else self.iwm_path
+        out = []
+        n = int((now - ct(8, 30, 0)).total_seconds() // 60)
+        for i in range(max(0, min(n, 390))):
+            t0 = ct(8, 30, 0) + timedelta(minutes=i)
+            c = f(i); o = f(i - 1) if i else c
+            out.append({"t": t0.astimezone(timezone.utc).isoformat(), "o": o, "h": max(o, c) + 0.02, "l": min(o, c) - 0.02,
+                        "c": c, "v": 1000 + 10 * i, "tf": 1})
+        if tf == "5Min":
+            return [b for b in C.aggregate_5m(out) if C.bar_start(b).timestamp() + 300 <= now.timestamp()]
+        return out
+
+    def quotes(self, occs, now):
+        if not self.quotes_ok:
+            return {}
+        out = {}
+        for o in occs:
+            if o in self.quote_override:
+                v = self.quote_override[o](now) if callable(self.quote_override[o]) else self.quote_override[o]
+                out[o] = {"bid": v, "ask": v, "mid": v, "source": "fake"}
+                continue
+            p = TI.parse_occ(o)
+            s = self.px(p["underlying"], now)
+            intr = max(s - p["strike"], 0) if p["right"] == "C" else max(p["strike"] - s, 0)
+            m = round(intr + 1.2 * math.exp(-abs(s - p["strike"]) / 4.0) + 0.05, 2)
+            out[o] = {"bid": m - 0.01, "ask": m + 0.01, "mid": m, "iv": 0.2, "delta": 0.5, "source": "fake"}
+        return out
+
+    def walls(self, sym, now):
+        return self._walls.get(sym)
+
+    def slot_curves(self, sym):
+        return None
+
+    def squeeze(self):
+        return None if self.gex is None else {"sign": "positive" if self.gex >= 0 else "negative", "gex": self.gex, "date": "2026-12-15"}
+
+    def vol_term(self, now):
+        return RI.vol_term(*self.vol) if self.vol else None
+
+    def prior_close(self, sym):
+        return 700.0 if sym == "SPY" else 265.0
+
+    def iv_prior(self, sym):
+        return 20.0
+
+    def tickets(self, now):
+        return [dict(t) for t in self._tickets]
+
+
+class FakeBroker(DR.FakeBroker):
+    pass
+
+
+def make_runner(tmp, data=None, wake=None, day=DAY):
+    data = data or FakeData()
+    clock = {"now": ct(8, 30)}
+    br = FakeBroker(data, lambda: clock["now"])
+    wakes = []
+    r = D.DailyPaperRunner(day, data, br, run_dir=Path(tmp) / "run", track_path=Path(tmp) / "trades.jsonl",
+                           root=Path(tmp) / "sandbox", echo=False, wait_fill_sec=0, sleep=lambda s: None, mode="test",
+                           wake=wake or (lambda p: wakes.append(p) or {"status": "recorded"}))
+    r._clock = clock; r._wakes = wakes
+    return r, br, data
+
+
+def step(r, now):
+    r._clock["now"] = now
+    return r.tick(now)
+
+
+def armed_cand(r, sym="SPY", direction="long", level=None, cid="TEST-SPY-LONG", source="strategy", structure="vertical",
+               dte=1, now=None, plan=None, invalidate=None, target=None):
+    now = now or r.now
+    px = r.data.px(sym, now)
+    right = "C" if direction == "long" else "P"
+    exp = S.next_trading_day(DAY, dte) if dte else DAY
+    if plan is None:
+        lk, sk = FB.default_strikes(sym, px, right)
+        plan = FB.build_vertical(sym, exp, right, lk, sk)
+    c = {"cid": cid, "source": source, "strategy": "opening_range_break", "label": "test", "symbol": sym,
+         "direction": direction, "right": right, "dte": dte, "structure": structure,
+         "trigger": {"op": ">" if direction == "long" else "<", "level": level if level is not None else px - 1.0, "kind": "close"},
+         "invalidate": invalidate or {"op": "<" if direction == "long" else ">", "level": px - 50 if direction == "long" else px + 50},
+         "target": target, "plan": plan, "armed_ts": now.timestamp(), "armed_ct": now.isoformat(), "armed_by": "test",
+         "qty_cap": None, "size_factor": 1.0, "flags": []}
+    r.st["armed"][cid] = c
+    return c
+
+
+def bar_at(h, m, c, hi=None, lo=None):
+    t0 = ct(h, m, 0)
+    return {"t": t0.astimezone(timezone.utc).isoformat(), "o": c, "h": hi if hi is not None else c + 0.1,
+            "l": lo if lo is not None else c - 0.1, "c": c, "v": 1000, "tf": 5}
+
+
+# ======================================================================================================================
+class TestComposite(unittest.TestCase):
+    def test_trend_up_scores_positive_and_lists_unavailable(self):
+        d = FakeData()
+        b1 = d.bars("SPY", "1Min", ct(11, 0))
+        res = C.compute("SPY", b1, C.em_from_iv(700, 20))
+        self.assertGreater(res["composite"], 0.89)
+        self.assertIn(res["grade"], ("LEAN", "TRADE"))
+        self.assertTrue(res["trend_confirmed"])
+        for k in ("breadth_proxy", "nyse_tick", "cum_delta", "rvol"):
+            self.assertTrue(any(u.startswith(k) for u in res["unavailable"]), k)
+        self.assertAlmostEqual(sum(res["contributions"].values()), res["composite"], places=3)
+
+    def test_no_bars_or_em_is_unavailable_not_zero(self):
+        self.assertIsNone(C.compute("SPY", [], 8.0)["composite"])
+        d = FakeData()
+        self.assertIsNone(C.compute("SPY", d.bars("SPY", "1Min", ct(10, 0)), None)["composite"])
+
+    def test_or_ib_states_only_after_their_windows(self):
+        d = FakeData()
+        res = C.compute("SPY", d.bars("SPY", "1Min", ct(8, 59, 0)), 8.8)
+        self.assertEqual(res["factors"]["opening_range_state"], 0.0)
+        res = C.compute("SPY", d.bars("SPY", "1Min", ct(10, 0, 0)), 8.8)
+        self.assertEqual(res["factors"]["opening_range_state"], 1.0)
+        self.assertEqual(res["factors"]["initial_balance_state"], 1.0)
+
+
+class TestRegimeInputs(unittest.TestCase):
+    def test_squeeze_prior_day_only(self):
+        rows = RI.parse_dix_csv("date,price,dix,gex\n2026-12-10,7046,0.45,-334528727.6\n2026-12-11,7066,0.43,1065944835.8\n")
+        g = RI.prior_day_gex(rows, date(2026, 12, 11))
+        self.assertEqual(g["date"], "2026-12-10"); self.assertEqual(g["sign"], "negative")
+        self.assertEqual(RI.prior_day_gex(rows, date(2026, 12, 14))["sign"], "positive")
+
+    def test_cboe_history_and_term(self):
+        h = RI.parse_cboe_history("DATE,OPEN,HIGH,LOW,CLOSE\n12/10/2026,1,1,1,26.23\n12/11/2026,1,1,1,23.25\n")
+        self.assertEqual(RI.prior_close(h, date(2026, 12, 11)), 26.23)
+        self.assertEqual(RI.vol_term(26.0, 25.0)["state"], "backwardation")
+        self.assertEqual(RI.straddle_em(2.0, 2.0), 5.0)
+        self.assertIsNone(RI.straddle_em(None, 2.0))
+
+    def test_regime_source_failure_is_none_not_pass(self):
+        src = RI.RegimeSource(fetch=lambda u, h: (_ for _ in ()).throw(OSError("down")))
+        self.assertIsNone(src.squeeze(DAY)); self.assertTrue(src.errors)
+
+
+class TestTicketParsing(unittest.TestCase):
+    def test_plain_zone_and_nofit(self):
+        base = {"contract": "SPY 706P exp 2026-12-14 (put)", "contracts": 1, "underlying_stop": 708.25, "target_underlying": 700,
+                "quote_timestamp": "Underlying quotes 2026-12-11 11:35:25 CT"}
+        c = S.parse_ticket({**base, "ticket_id": "A", "underlying_trigger": "SPY 5-min bar CLOSES below 706.75 in negative gamma"}, date(2026, 12, 11))
+        self.assertEqual(c["trigger"], {"op": "<", "level": 706.75, "kind": "close"}); self.assertEqual(c["structure"], "single")
+        z = S.parse_ticket({**base, "ticket_id": "B", "contract": "IWM 265C exp 2026-12-14 (call)", "underlying_stop": 264.4,
+                            "underlying_trigger": "IWM trades down into 264.70-264.90, then a 5-min bar CLOSES back above 264.90. Long only; not armed if IWM already closed a 5-min bar below 264.40."},
+                           date(2026, 12, 11))
+        self.assertEqual(z["trigger"]["kind"], "zone_close"); self.assertEqual(z["trigger"]["zone"]["disarm_below"], 264.4)
+        n = S.parse_ticket({**base, "ticket_id": "C", "underlying_trigger": "SPY CLOSES above 711.45 with RVOL not fading"}, date(2026, 12, 11))
+        self.assertIn("no_fit", n)
+
+
+# ======================================================================================================================
+class TestCheckpointsAndEvents(unittest.TestCase):
+    def test_checkpoint_schedule_and_late_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, br, d = make_runner(tmp)
+            self.assertIsNone(r.due_checkpoint(ct(8, 59)))
+            self.assertEqual(r.due_checkpoint(ct(9, 0)), "09:00")
+            self.assertEqual(r.due_checkpoint(ct(11, 15)), "10:30")      # late start: only the latest one runs
+            r.start(ct(8, 30))
+            labels = []
+            t = ct(8, 30)
+            while t <= ct(14, 35):
+                out = step(r, t)
+                if out["scored"] is not None:
+                    labels.append(r.st["scorings"][-1]["label"])
+                t += timedelta(minutes=1)
+            cps = [l for l in labels if l.startswith("checkpoint")]
+            self.assertEqual(cps, ["checkpoint " + c for c in D.CHECKPOINTS])
+            for c in D.CHECKPOINTS:
+                hh = c.replace(":", "")
+                self.assertTrue((r.run_dir / f"snapshot_{hh}.json").exists())
+                self.assertTrue((r.run_dir / f"candidates_{hh}.json").exists())
+
+    def _regime(self, gex=-1.0, vix=(20, 21)):
+        return {"gamma": {"sign": "positive" if gex >= 0 else "negative"}, "vol_term": RI.vol_term(*vix)}
+
+    def test_events_gamma_vol_composite_and_levels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, br, d = make_runner(tmp)
+            r.ctx = {"SPY": {"comp": {"composite": 0.5}, "walls": {"call_wall": 710.0}, "em_bounds": {"upper": 712.0, "lower": 690.0}},
+                     "IWM": {"comp": {"composite": 0.1}}}
+            self.assertEqual(r.detect_events(self._regime(), {}), [])                 # first look: baseline only
+            self.assertEqual(r.detect_events(self._regime(), {}), [])                 # nothing changed: no event
+            ev = r.detect_events(self._regime(gex=1.0), {})
+            self.assertTrue(any("gamma regime flipped" in e for e in ev))
+            ev = r.detect_events(self._regime(gex=1.0, vix=(22, 21)), {})
+            self.assertTrue(any("VIX crossed above VIX3M" in e for e in ev))
+            r.ctx["SPY"]["comp"]["composite"] = 0.95
+            ev = r.detect_events(self._regime(gex=1.0, vix=(22, 21)), {})
+            self.assertTrue(any("SPY composite crossed +0.89" in e for e in ev))
+            ev = r.detect_events(self._regime(gex=1.0, vix=(22, 21)), {"SPY": [bar_at(10, 0, 709.9, hi=710.2, lo=709.5)]})
+            self.assertTrue(any("call wall 710" in e for e in ev))
+            ev = r.detect_events(self._regime(gex=1.0, vix=(22, 21)), {"SPY": [bar_at(10, 5, 709.9, hi=710.2, lo=709.5)]})
+            self.assertFalse(any("call wall" in e for e in ev))                       # one touch per level per day
+            ev = r.detect_events(self._regime(gex=1.0, vix=(22, 21)), {"SPY": [bar_at(10, 10, 711.9, hi=712.1, lo=711.5)]})
+            self.assertTrue(any("upper expected-move edge" in e for e in ev))
+
+    def test_event_rescore_between_checkpoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, br, d = make_runner(tmp)
+            r.start(ct(8, 30))
+            for t in (ct(9, 0), ct(9, 1)):
+                step(r, t)
+            n = len(r.st["scorings"])
+            r.st["signals"]["gamma"] = "positive"                                   # data now says negative -> flip
+            step(r, ct(9, 5))
+            self.assertGreater(len(r.st["scorings"]), n)
+            self.assertIn("gamma regime flipped", r.st["scorings"][-1]["label"])
+
+
+class TestGates(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.r, self.br, self.d = make_runner(self.tmp.name)
+        self.r.start(ct(8, 30))
+        self.reg = {"gamma": {"sign": "negative"}, "vol_term": RI.vol_term(20, 21)}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def cand(self, **kw):
+        base = {"cid": "G-1", "source": "strategy", "strategy": "opening_range_break", "label": "t", "symbol": "SPY",
+                "direction": "long", "right": "C", "dte": 1, "structure": "vertical", "trigger": {"op": ">", "level": 702.0, "kind": "close"},
+                "invalidate": {"op": "<", "level": 690.0}, "target": 720.0}
+        base.update(kw)
+        return base
+
+    def ctx_at(self, now):
+        self.r.now = now
+        for s in D.SYMBOLS:
+            self.r.ctx[s] = self.r._context(s, now, full=True)
+
+    def test_passes_inside_window(self):
+        self.ctx_at(ct(10, 0))
+        res = self.r.evaluate(self.cand(), self.reg, ct(10, 0))
+        self.assertTrue(res["ok"], res["reasons"]); self.assertEqual(res["plan"]["structure"], "vertical")
+        self.assertLessEqual(FB.worst_case(res["plan"]["net_at_arm"], 1), 550)
+
+    def test_time_gate_after_1430(self):
+        self.ctx_at(ct(14, 31))
+        res = self.r.evaluate(self.cand(), self.reg, ct(14, 31))
+        self.assertFalse(res["ok"]); self.assertTrue(any("no new risk" in x for x in res["reasons"]), res["reasons"])
+
+    def test_fomc_blackout(self):
+        fed = date(2026, 12, 9)
+        r, br, d = make_runner(self.tmp.name + "/fed", day=fed)
+        r.now = ct(13, 0, day=fed)
+        res = r.evaluate(self.cand(), self.reg, ct(13, 0, day=fed))
+        self.assertTrue(any("FOMC decision day" in x for x in res["reasons"]), res["reasons"])
+        res = r.evaluate(self.cand(), self.reg, ct(13, 10, day=fed))              # window is 12:30-13:05 CT
+        self.assertFalse(any("FOMC" in x for x in res["reasons"]))
+
+    def test_month_end_half_flag(self):
+        self.assertEqual(FB.month_end_half(ct(10, 0, day=date(2026, 12, 31)))["factor"], 0.5)
+        self.assertEqual(FB.month_end_half(ct(10, 0))["factor"], 1.0)
+
+    def test_single_leg_ticket_refused_without_trend_grade_and_never_converted(self):
+        self.ctx_at(ct(10, 0))
+        self.r.ctx["SPY"]["comp"]["composite"] = 0.3
+        t = self.cand(cid="ITGT-X", source="ticket", structure="single",
+                      contract={"underlying": "SPY", "strike": 705.0, "right": "C", "expiry": S.next_trading_day(DAY).isoformat()})
+        res = self.r.evaluate(t, self.reg, ct(10, 0))
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("never converted" in x for x in res["reasons"]))
+        self.assertIsNone(res["plan"])
+
+    def test_expected_move_gate(self):
+        self.ctx_at(ct(10, 0))
+        self.r.ctx["SPY"]["comp"]["trend_confirmed"] = False
+        real = self.d.quotes
+
+        def cheap_puts(occs, now):                     # straddle EM collapses -> breakeven too far for it
+            out = real(occs, now)
+            for o, v in out.items():
+                if TI.parse_occ(o)["right"] == "P":
+                    out[o] = {**v, "bid": 0.01, "ask": 0.03, "mid": 0.02}
+            return out
+        self.d.quotes = cheap_puts
+        res = self.r.evaluate(self.cand(), self.reg, ct(10, 0))
+        self.assertTrue(any(x.startswith("expected move") for x in res["reasons"]), res["reasons"])
+        self.d.quotes = real
+        res = self.r.evaluate(self.cand(), self.reg, ct(10, 0))
+        self.assertFalse(any(x.startswith("expected move") for x in res["reasons"]), res["reasons"])
+
+    def test_positive_gamma_between_walls_needs_trade_grade(self):
+        self.d._walls = {"SPY": {"call_wall": 760.0, "put_wall": 650.0}}
+        self.ctx_at(ct(10, 0))
+        self.r.ctx["SPY"]["comp"]["grade"] = "LEAN"
+        res = self.r.evaluate(self.cand(), {"gamma": {"sign": "positive"}, "vol_term": None}, ct(10, 0))
+        self.assertTrue(any("between the walls" in x for x in res["reasons"]))
+
+    def test_one_expression_per_view_and_entry_cap(self):
+        self.ctx_at(ct(10, 0))
+        armed_cand(self.r, cid="OTHER", now=ct(10, 0))
+        res = self.r.evaluate(self.cand(), self.reg, ct(10, 0))
+        self.assertTrue(any("one expression per view" in x for x in res["reasons"]), res["reasons"])
+        self.r.st["armed"].clear(); self.r.st["entries"] = D.MAX_ENTRIES
+        res = self.r.evaluate(self.cand(), self.reg, ct(10, 0))
+        self.assertTrue(any("entry cap" in x for x in res["reasons"]))
+
+    def test_one_contract_over_cap_is_refused(self):
+        self.ctx_at(ct(10, 0))
+        plan = FB.build_vertical("SPY", S.next_trading_day(DAY), "C", 700, 705)
+        for l in plan["legs"]:
+            self.d.quote_override[l["occ"]] = 9.0 if l["side"] == "buy" else 2.0     # net 7.00 -> $700 > $550
+        c = self.cand()
+        self.r.ctx["SPY"]["price"] = 700.2
+        res = self.r.evaluate(c, self.reg, ct(10, 0))
+        self.assertFalse(res["ok"]); self.assertTrue(any("above the 550 dollar cap" in x for x in res["reasons"]))
+
+    def test_opposing_strong_composite_caps_one_contract(self):
+        self.ctx_at(ct(10, 0))
+        self.r.ctx["SPY"]["comp"]["composite"] = 1.2
+        res = self.r.evaluate(self.cand(direction="short", right="P", trigger={"op": "<", "level": 701.0, "kind": "close"},
+                                        invalidate={"op": ">", "level": 720.0}), self.reg, ct(10, 0))
+        self.assertEqual(res["qty_cap"], 1); self.assertTrue(any("opposes a strong composite" in f for f in res["flags"]))
+
+
+class TestCaps(unittest.TestCase):
+    def test_size_vertical_floor_never_beats_cap(self):
+        self.assertEqual(FB.size_vertical(2.32), 2)
+        self.assertEqual(FB.size_vertical(5.50), 1)
+        self.assertEqual(FB.size_vertical(5.51), 0)
+        for net in (0.05, 0.4, 1.0, 2.7, 5.5):
+            self.assertLessEqual(FB.worst_case(net, FB.size_vertical(net)), 550)
+
+    def test_pair_cap_reduces_qty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, br, d = make_runner(tmp)
+            r.start(ct(8, 30))
+            r.st["positions"].append({"cid": "IWM-1", "symbol": "IWM", "direction": "long", "worst_case": 500.0,
+                                      "plan": FB.build_vertical("IWM", S.next_trading_day(DAY), "C", 265, 267), "qty": 1})
+            c = armed_cand(r, now=ct(10, 0, 0))
+            for l in c["plan"]["legs"]:
+                d.quote_override[l["occ"]] = 3.0 if l["side"] == "buy" else 1.5      # net 1.50 -> 3 lots alone, pair cap allows 2
+            r.now = ct(10, 5)
+            bar = bar_at(10, 0, c["trigger"]["level"] + 1)
+            pos = r.try_entry(c, TI.make_evidence(bar, True, op=">", level=c["trigger"]["level"]), ct(10, 5), None)
+            self.assertIsNotNone(pos)
+            self.assertEqual(pos["qty"], 2)
+            self.assertLessEqual(pos["worst_case"] + 500.0, 825.0)
+
+
+class TestEntryIntegrity(unittest.TestCase):
+    def test_no_pre_trigger_and_no_swap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, br, d = make_runner(tmp)
+            r.start(ct(8, 30))
+            c = armed_cand(r, now=ct(10, 0, 0))
+            lvl = c["trigger"]["level"]
+            r.now = ct(10, 5)
+            # trigger not met on the close (only touched intrabar)
+            bad = bar_at(10, 0, lvl - 0.5, hi=lvl + 1)
+            self.assertIsNone(r.try_entry(c, TI.make_evidence(bad, True, op=">", level=lvl), ct(10, 5), None))
+            # bar still forming
+            forming = bar_at(10, 3, lvl + 1)
+            self.assertIsNone(r.try_entry(c, TI.make_evidence(forming, True, op=">", level=lvl), ct(10, 5), None))
+            # a different contract is never traded
+            other = FB.build_vertical("SPY", S.next_trading_day(DAY), "P", 700, 695)
+            ok_bar = bar_at(10, 0, lvl + 1)
+            self.assertIsNone(r.try_entry(c, TI.make_evidence(ok_bar, True, op=">", level=lvl), ct(10, 5), None, proposed_plan=other))
+            self.assertEqual(r.ledger.state(c["cid"]), "expired")                     # skipped and logged, not swapped
+            self.assertEqual(len(br.orders), 0)
+
+    def test_trigger_bar_before_arming_cannot_fire(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, br, d = make_runner(tmp)
+            r.start(ct(8, 30))
+            c = armed_cand(r, now=ct(10, 7, 0))
+            r.now = ct(10, 8)
+            old = bar_at(10, 0, c["trigger"]["level"] + 1)                            # closed 10:05, armed 10:07
+            self.assertIsNone(r.try_entry(c, TI.make_evidence(old, True, op=">", level=c["trigger"]["level"]), ct(10, 8), None))
+            self.assertEqual(len(br.orders), 0)
+
+
+class TestKillFlag(unittest.TestCase):
+    def test_kill_flag_halts_entries_and_exits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, br, d = make_runner(tmp)
+            r.start(ct(8, 30))
+            step(r, ct(9, 50))
+            c = armed_cand(r, now=ct(9, 50))
+            import _reduce_only as RO
+            RO.set_kill("test", "test", root=r.root)
+            for t in range(10):
+                step(r, ct(9, 51) + timedelta(minutes=t))
+            self.assertEqual(len(br.orders), 0, "no entry while killed")
+            # an open position whose exit is due is NOT closed while killed
+            r.st["armed"].clear()
+            plan = c["plan"]
+            br.pos[plan["legs"][0]["occ"]] = 1; br.pos[plan["legs"][1]["occ"]] = -1
+            r.st["positions"].append({"cid": "P1", "strategy": "x", "label": "x", "symbol": "SPY", "direction": "long", "plan": plan,
+                                      "qty": 1, "entry_net": 2.0, "worst_case": 200.0, "filled_ct": ct(9, 0).isoformat(),
+                                      "filled_ts": ct(9, 0).timestamp(), "invalidate": None, "target": None, "dte0": False,
+                                      "be_armed": False, "mae_mfe": {"entry": 2.0, "low": 2.0, "high": 2.0}, "exit_attempts": 0})
+            step(r, ct(14, 56))
+            self.assertEqual(len(br.orders), 0, "no exit while killed")
+            self.assertTrue(any(json.loads(l)["ev"] == "EXIT_HELD_KILL_FLAG" for l in Path(r.log_path).read_text().splitlines()))
+            RO.clear_kill(root=r.root)
+            step(r, ct(14, 57))
+            self.assertEqual(len(br.orders), 1)
+            self.assertEqual(br.orders[0]["body"]["order_class"], "mleg")
+            self.assertEqual(br.pos.get(plan["legs"][0]["occ"], 0), 0); self.assertEqual(br.pos.get(plan["legs"][1]["occ"], 0), 0)
+
+
+class TestRestartSafety(unittest.TestCase):
+    def test_disarm_rebuilt_after_restart_and_entered_never_reenters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # IWM drops below the disarm level after the ticket is armed, while no process is running
+            path = lambda i: 265.0 if i < 100 else 264.0
+            d = FakeData(iwm_path=path)
+            r, br, _ = make_runner(tmp, data=d)
+            r.start(ct(9, 0))
+            plan = {"structure": "single", "underlying": "IWM", "expiry": "2026-12-17", "right": "C",
+                    "legs": [{"occ": FB.occ("IWM", date(2026, 12, 17), "C", 265), "strike": 265, "side": "buy"}]}
+            z = {"zl": 264.7, "zh": 264.9, "dir": "up", "level": 264.9, "disarm_below": 264.4}
+            r.st["armed"]["ITGT-Z"] = {"cid": "ITGT-Z", "source": "ticket", "strategy": "tactician_ticket", "label": "t", "symbol": "IWM",
+                                       "direction": "long", "right": "C", "trigger": {"op": ">", "level": 264.9, "kind": "zone_close", "zone": z},
+                                       "invalidate": {"op": "<", "level": 264.0}, "plan": plan, "armed_ts": ct(9, 0).timestamp(),
+                                       "armed_ct": ct(9, 0).isoformat()}
+            r.save()
+            # new process two hours later
+            r2, br2, _ = make_runner(tmp, data=d)
+            r2.start(ct(11, 30))
+            self.assertEqual(r2.ledger.state("ITGT-Z"), "disarmed")
+            self.assertNotIn("ITGT-Z", r2.st["armed"])
+            # an entered ticket is terminal for every later process
+            r2.ledger.mark("ENTERED-1", "entered", "x")
+            r3, _, _ = make_runner(tmp, data=d)
+            r3.start(ct(12, 0))
+            self.assertTrue(r3.ledger.is_terminal("ENTERED-1"))
+
+    def test_bar_closed_before_restart_does_not_fire(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, br, d = make_runner(tmp)
+            r.start(ct(9, 0))
+            armed_cand(r, now=ct(9, 0), level=0.0)                                    # any close meets the trigger
+            r.save()
+            r2, br2, _ = make_runner(tmp, data=d)
+            r2.start(ct(10, 2))
+            r2.st["last_bar"]["SPY"] = None
+            r2._clock["now"] = ct(10, 2)
+            r2.manage_entries(ct(10, 2), {"SPY": [bar_at(9, 55, 705.0)]}, None)      # closed 10:00, before the restart
+            self.assertEqual(len(br2.orders), 0)
+
+
+class TestRouting(unittest.TestCase):
+    def test_each_symbol_uses_its_own_data_and_iwm_without_data_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = FakeData(iwm_ok=False)
+            r, br, _ = make_runner(tmp, data=d)
+            r.start(ct(8, 30))
+            r.now = ct(10, 0)
+            for s in D.SYMBOLS:
+                r.ctx[s] = r._context(s, ct(10, 0), full=True)
+            self.assertIsNone(r.ctx["IWM"]["comp"]["composite"])
+            self.assertIsNotNone(r.ctx["SPY"]["comp"]["composite"])
+            res = r.evaluate({"cid": "I-1", "source": "strategy", "strategy": "x", "label": "x", "symbol": "IWM", "direction": "long",
+                              "right": "C", "dte": 1, "structure": "vertical", "trigger": {"op": ">", "level": 265.5, "kind": "close"}},
+                             {"gamma": {"sign": "negative"}, "vol_term": None}, ct(10, 0))
+            self.assertFalse(res["ok"]); self.assertTrue(any("IWM data not ready" in x for x in res["reasons"]))
+            self.assertIn("IWM", d.asked); self.assertIn("SPY", d.asked)
+
+    def test_strategy_candidates_use_only_their_symbol(self):
+        d = FakeData(iwm_path=lambda i: 265.0 + 0.03 * i)
+        comp = C.compute("IWM", d.bars("IWM", "1Min", ct(11, 0)), C.em_from_iv(265, 20))
+        cands = S.strategy_candidates("IWM", comp, None, DAY, ct(11, 0), d.bars("IWM", "5Min", ct(11, 0)))
+        self.assertTrue(cands)
+        self.assertTrue(all(c["symbol"] == "IWM" for c in cands))
+        self.assertTrue(all(c["structure"] == "vertical" for c in cands))
+
+
+class TestTimeWindowAndExits(unittest.TestCase):
+    def _pos(self, r, br, dte0=False, entry=2.0):
+        exp = DAY if dte0 else S.next_trading_day(DAY)
+        plan = FB.build_vertical("SPY", exp, "C", 705, 710)
+        br.pos[plan["legs"][0]["occ"]] = 2; br.pos[plan["legs"][1]["occ"]] = -2
+        p = {"cid": "W-0" if dte0 else "W-1", "strategy": "x", "label": "x", "symbol": "SPY", "direction": "long", "plan": plan,
+             "qty": 2, "entry_net": entry, "worst_case": entry * 200, "filled_ct": ct(13, 0).isoformat(),
+             "filled_ts": ct(13, 0).timestamp(), "invalidate": None, "target": None, "dte0": dte0,
+             "be_armed": False, "mae_mfe": {"entry": entry, "low": entry, "high": entry}, "exit_attempts": 0}
+        r.st["positions"].append(p)
+        return p
+
+    def test_exit_times(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, br, d = make_runner(tmp)
+            p0 = {"dte0": True, "entry_net": 2.0, "filled_ts": ct(13, 0).timestamp(), "mae_mfe": {"low": 2, "high": 2}, "direction": "long"}
+            p1 = dict(p0, dte0=False)
+            self.assertIsNone(r.exit_reason(dict(p0), 2.1, [], ct(14, 44)))
+            self.assertIn("2:45", r.exit_reason(dict(p0), 2.1, [], ct(14, 45)))
+            self.assertIsNone(r.exit_reason(dict(p1), 2.1, [], ct(14, 45)))
+            self.assertIn("2:49", r.exit_reason(dict(p1), 2.1, [], ct(14, 49)))
+            self.assertIn("2:55", r.exit_reason(dict(p1), None, [], ct(14, 55)))
+
+    def test_stop_policy_v2_on_net_value(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, br, d = make_runner(tmp)
+            base = {"dte0": False, "entry_net": 2.0, "filled_ts": ct(10, 0).timestamp(), "direction": "long"}
+            p = dict(base, mae_mfe={"low": 2, "high": 2})
+            self.assertIn("catastrophe", r.exit_reason(p, 0.79, [], ct(10, 10)))
+            p = dict(base, mae_mfe={"low": 2, "high": 2})
+            self.assertIsNone(r.exit_reason(p, 3.05, [], ct(10, 10))); self.assertTrue(p["be_armed"])
+            self.assertIn("breakeven", r.exit_reason(p, 1.99, [], ct(10, 20)))
+            p = dict(base, mae_mfe={"low": 2, "high": 2})
+            self.assertIn("afternoon target", r.exit_reason(p, 3.0, [], ct(13, 5)))
+            p = dict(base, mae_mfe={"low": 2, "high": 2})
+            self.assertIn("no progress", r.exit_reason(p, 1.9, [], ct(11, 16)))
+            p = dict(base, mae_mfe={"low": 2, "high": 2}, invalidate={"op": "<", "level": 700.0})
+            self.assertIn("structure stop", r.exit_reason(p, 2.1, [bar_at(10, 30, 699.5)], ct(10, 36)))
+
+    def test_no_entry_after_1430_and_flat_by_1455(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, br, d = make_runner(tmp)
+            r.start(ct(8, 30))
+            step(r, ct(14, 20))
+            c = armed_cand(r, now=ct(14, 20), level=0.0)
+            for m in range(21, 36):
+                step(r, ct(14, m))
+            entries = [o for o in br.orders if o["body"].get("legs", [{}])[0].get("position_intent") == "buy_to_open"]
+            self.assertTrue(all(D.hm(datetime.fromisoformat(o["ct"])) < (14, 30) for o in entries))
+            self.assertNotIn(c["cid"], r.st["armed"])
+            self._pos(r, br, dte0=True); self._pos(r, br, dte0=False)
+            for m in range(36, 60):
+                step(r, ct(14, m))
+            self.assertEqual(r.st["positions"], [])
+            closes = {x["cid"]: x["exit_ct"] for x in r.st["closed"]}
+            self.assertLessEqual(closes["W-0"][11:16], "14:45"); self.assertLessEqual(closes["W-1"][11:16], "14:49")
+
+
+class TestTwoLegExit(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.r, self.br, self.d = make_runner(self.tmp.name)
+        self.r.start(ct(8, 30)); self.r.now = ct(11, 0)
+        self.plan = FB.build_vertical("SPY", S.next_trading_day(DAY), "C", 705, 710)
+        self.pos = {"cid": "X-1", "strategy": "x", "label": "x", "symbol": "SPY", "direction": "long", "plan": self.plan, "qty": 2,
+                    "entry_net": 2.0, "worst_case": 400.0, "filled_ct": ct(10, 0).isoformat(), "filled_ts": ct(10, 0).timestamp(),
+                    "invalidate": None, "target": None, "dte0": False, "be_armed": False,
+                    "mae_mfe": {"entry": 2.0, "low": 2.0, "high": 2.0}, "exit_attempts": 0}
+        self.r.st["positions"].append(self.pos)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_both_legs_one_mleg_order(self):
+        L, Sh = self.plan["legs"][0]["occ"], self.plan["legs"][1]["occ"]
+        self.br.pos = {L: 2, Sh: -2}
+        out = self.r.close_position(self.pos, "test", 2.5, {}, ct(11, 0))
+        self.assertEqual(out["action"], "sent")
+        body = self.br.orders[-1]["body"]
+        self.assertEqual(body["order_class"], "mleg"); self.assertEqual(body["qty"], "2")
+        intents = {l["symbol"]: l["position_intent"] for l in body["legs"]}
+        self.assertEqual(intents, {L: "sell_to_close", Sh: "buy_to_close"})
+        self.assertEqual(self.br.pos.get(L), 0); self.assertEqual(self.br.pos.get(Sh), 0)
+        self.assertEqual(self.r.st["positions"], [])
+        trade = json.loads(Path(self.r.track_path).read_text().splitlines()[-1])
+        self.assertEqual(trade["strategy"], "x"); self.assertIn("setup_type", trade); self.assertIn("regime_tags", trade)
+
+    def test_qty_capped_by_broker_on_both_legs(self):
+        L, Sh = self.plan["legs"][0]["occ"], self.plan["legs"][1]["occ"]
+        self.br.pos = {L: 1, Sh: -2}
+        self.r.close_position(self.pos, "test", 2.5, {}, ct(11, 0))
+        self.assertEqual(self.br.orders[-1]["body"]["qty"], "1")
+        self.assertGreaterEqual(self.br.pos.get(L, 0), 0)                            # never sold below zero
+
+    def test_unmatched_legs_send_nothing_and_flag_for_review(self):
+        L, Sh = self.plan["legs"][0]["occ"], self.plan["legs"][1]["occ"]
+        self.br.pos = {Sh: -2}                                                        # long leg already gone
+        out = self.r.close_position(self.pos, "test", 2.5, {}, ct(11, 0))
+        self.assertEqual(out["action"], "legs_unmatched")
+        self.assertEqual(self.br.orders, [])                                          # shared policy: hold, never leg out
+        self.assertEqual(self.br.pos.get(Sh), -2); self.assertFalse(self.br.pos.get(L))
+        self.assertTrue(any(e.get("ev") == "EXIT_HELD_LEGS_UNMATCHED" for e in read_log(self.r)))
+        n = len(self.r.st["wake_sigs"])
+        self.r.close_position(self.pos, "test", 2.5, {}, ct(11, 1))
+        self.assertEqual(len(self.r.st["wake_sigs"]), n)                              # flagged once
+
+    def test_neither_leg_held_sends_nothing(self):
+        self.br.pos = {}
+        out = self.r.close_position(self.pos, "test", 2.5, {}, ct(11, 0))
+        self.assertEqual(out["action"], "not_held"); self.assertEqual(self.br.orders, [])
+
+
+def read_log(r):
+    p = Path(r.run_dir) / "log.jsonl"
+    return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+
+class TestWake(unittest.TestCase):
+    def test_wake_only_on_new_arm_or_flip_and_never_twice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, br, d = make_runner(tmp)
+            r.start(ct(8, 30))
+            reg = {"gamma": {"sign": "negative"}, "vol_term": RI.vol_term(20, 21)}
+            r.score(ct(9, 0), "checkpoint 09:00", "0900", reg)
+            n0 = len(r._wakes)
+            r.score(ct(9, 1), "again", "0901", reg)                                 # nothing changed
+            self.assertEqual(len(r._wakes), n0)
+            r.score(ct(9, 2), "flip", "0902", {"gamma": {"sign": "positive"}, "vol_term": RI.vol_term(20, 21)})
+            self.assertEqual(len(r._wakes), n0 + 1)
+            self.assertIn("gamma regime negative to positive", r._wakes[-1]["regime_flip"])
+            r.score(ct(9, 3), "same", "0903", {"gamma": {"sign": "positive"}, "vol_term": RI.vol_term(20, 21)})
+            self.assertEqual(len(r._wakes), n0 + 1)
+
+    def test_no_webhook_files_a_wake_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = FakeData()
+            r = D.DailyPaperRunner(DAY, data, FakeBroker(data, lambda: ct(9, 0)), run_dir=Path(tmp) / "run",
+                                   track_path=Path(tmp) / "t.jsonl", root=Path(tmp) / "sb", echo=False, mode="test")
+            os.environ.pop("HORSEY_CIO_WEBHOOK_URL", None)
+            res = r._wake_default({"event": "paper_runner_wake"})
+            self.assertIn("filed", res["status"])
+            self.assertTrue((Path(tmp) / "run" / "wake_requests.jsonl").exists())
+
+
+class TestReplayHarness(unittest.TestCase):
+    def test_replay_runs_offline_with_fake_broker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = FakeData(path=lambda i: 700.0 + (0.0 if i < 30 else 0.05 * (i - 30)))
+            rep = DR.run_replay(DAY, Path(tmp) / "replay", Path(tmp), data=d)
+            for k in ("no_swaps", "no_pre_trigger_entries", "window_holds", "all_flat_by_1455"):
+                self.assertTrue(rep["checks"][k], k)
+            self.assertEqual([c["label"] for c in rep["checkpoints"] if c["label"].startswith("checkpoint")],
+                             ["checkpoint " + c for c in D.CHECKPOINTS])
+            self.assertGreaterEqual(rep["trades_n"], 1)
+            for t in rep["trades"]:
+                self.assertLessEqual(t["worst_case"], 550)
+                self.assertLess(t["entry_ct"], "14:30")
+            self.assertTrue((Path(tmp) / "replay" / "replay_report.json").exists())
+            self.assertFalse((Path(tmp) / "pod").exists(), "replay never writes into a real pod folder")
+
+    def test_fake_broker_has_no_network(self):
+        src = (HERE / "daily_paper_replay.py").read_text()
+        cls = src.split("class FakeBroker")[1].split("class ReplayData")[0]
+        self.assertNotIn("urllib", cls); self.assertNotIn("alpaca_request", cls)
+
+
+class TestHygiene(unittest.TestCase):
+    def test_paper_host_only_and_no_live_host(self):
+        src = (HERE / "daily_paper_runner.py").read_text()
+        self.assertNotIn("api.alpaca.markets\"", src.replace("paper-api.alpaca.markets", ""))
+        self.assertIn("refusing to run: broker host is not the Alpaca paper host", src)
+
+
+
+class TestSharedModules(unittest.TestCase):
+    """The runner routes through the shared scripts/_verticals.py, _entry_gates.py and _fill_log.py."""
+
+    def test_real_modules_loaded(self):
+        self.assertIsNotNone(D._V); self.assertIsNotNone(D._G); self.assertIsNotNone(D._F)
+
+    def test_expiry_skips_nyse_holiday(self):
+        self.assertEqual(D.next_td(date(2026, 12, 24), 1), date(2026, 12, 28))
+        self.assertEqual(D.next_td(date(2026, 12, 15), 2), date(2026, 12, 17))
+
+    def test_pair_cap_825_same_direction(self):
+        spy = [{"ticket_id": "A", "symbol": "SPY", "direction": "long", "worst_case": 464.0}]
+        self.assertFalse(D.V.pair_cap_ok(spy, {"ticket_id": "B", "symbol": "IWM", "direction": "long", "worst_case": 400.0})["ok"])
+        self.assertTrue(D.V.pair_cap_ok(spy, {"ticket_id": "B", "symbol": "IWM", "direction": "long", "worst_case": 300.0})["ok"])
+        self.assertFalse(D.V.pair_cap_ok([], {"ticket_id": "B", "symbol": "IWM", "direction": "long", "worst_case": 600.0})["ok"])
+
+    def test_close_is_one_mleg_reduce_only_with_credit_limit(self):
+        plan = D.V.build_vertical("SPY", date(2026, 12, 17), "C", 700.0, 705.0)
+        L, Sh = plan["legs"][0]["occ"], plan["legs"][1]["occ"]
+        cp = D.V.close_plan(plan, 3, {L: 2, Sh: -2}, 1.5, "x-out")
+        self.assertTrue(cp["ok"]); self.assertEqual(cp["qty"], 2)
+        b = cp["payload"]
+        self.assertEqual(b["order_class"], "mleg"); self.assertTrue(b["limit_price"].startswith("-"))
+        self.assertEqual({l["position_intent"] for l in b["legs"]}, {"sell_to_close", "buy_to_close"})
+        self.assertEqual(D.V.close_plan(plan, 1, {}, None, "x")["code"], "NOT_OPEN")
+
+    def test_open_payload_refuses_over_cap(self):
+        plan = D.V.build_vertical("SPY", date(2026, 12, 17), "C", 700.0, 705.0)
+        L, Sh = plan["legs"][0]["occ"], plan["legs"][1]["occ"]
+        q = {L: {"bid": 4.0, "ask": 4.1}, Sh: {"bid": 1.0, "ask": 1.1}}
+        with self.assertRaises(ValueError):
+            D.V.open_payload(plan, 2, 3.0, q, "C1", "C1-in")
+        b = D.V.open_payload(plan, 1, 3.0, q, "C1", "C1-in")
+        self.assertEqual(b["qty"], "1"); self.assertEqual(b["limit_price"], "3.00")
+
+
+class TestWrapper(unittest.TestCase):
+    def test_wrapper_command_and_status(self):
+        import run_daily_paper as W
+        self.assertEqual(W.command()[-2:], [str(Path(D.__file__).resolve().parent / "daily_paper_runner.py"), "run"])
+        with tempfile.TemporaryDirectory() as td:
+            st = W.status(root=Path(td), now=ct(9, 0))
+            self.assertEqual(set(st), {"session", "runner_running", "kill_flag_set", "run_folder_exists"})
+            self.assertFalse(st["run_folder_exists"])
+        lk = tempfile.NamedTemporaryFile(delete=False); lk.close()
+        self.assertFalse(W.lock_held(lk.name))
+        import fcntl
+        with open(lk.name, "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertTrue(W.lock_held(lk.name))
+        os.unlink(lk.name)
+
+if __name__ == "__main__":
+    unittest.main()
