@@ -10,6 +10,7 @@ import json
 import math
 import os
 import sys
+import time
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta, timezone
@@ -262,9 +263,7 @@ class TestCheckpointsAndEvents(unittest.TestCase):
             ev = r.detect_events(self._regime(gex=1.0, vix=(22, 21)), {})
             self.assertTrue(any("SPY composite crossed +0.89" in e for e in ev))
             ev = r.detect_events(self._regime(gex=1.0, vix=(22, 21)), {"SPY": [bar_at(10, 0, 709.9, hi=710.2, lo=709.5)]})
-            self.assertTrue(any("call wall 710" in e for e in ev))
-            ev = r.detect_events(self._regime(gex=1.0, vix=(22, 21)), {"SPY": [bar_at(10, 5, 709.9, hi=710.2, lo=709.5)]})
-            self.assertFalse(any("call wall" in e for e in ev))                       # one touch per level per day
+            self.assertFalse(any("wall" in e for e in ev), "walls are log-only: touching one is not an event")
             ev = r.detect_events(self._regime(gex=1.0, vix=(22, 21)), {"SPY": [bar_at(10, 10, 711.9, hi=712.1, lo=711.5)]})
             self.assertTrue(any("upper expected-move edge" in e for e in ev))
 
@@ -355,12 +354,12 @@ class TestGates(unittest.TestCase):
         res = self.r.evaluate(self.cand(), self.reg, ct(10, 0))
         self.assertFalse(any(x.startswith("expected move") for x in res["reasons"]), res["reasons"])
 
-    def test_positive_gamma_between_walls_needs_trade_grade(self):
+    def test_positive_gamma_no_longer_looks_at_walls(self):
         self.d._walls = {"SPY": {"call_wall": 760.0, "put_wall": 650.0}}
         self.ctx_at(ct(10, 0))
         self.r.ctx["SPY"]["comp"]["grade"] = "LEAN"
-        res = self.r.evaluate(self.cand(), {"gamma": {"sign": "positive"}, "vol_term": None}, ct(10, 0))
-        self.assertTrue(any("between the walls" in x for x in res["reasons"]))
+        res = self.r.evaluate(self.cand(), {"gamma": {"sign": "positive", "date": "2026-12-15"}, "vol_term": RI.vol_term(20, 21)}, ct(10, 0))
+        self.assertFalse(any("wall" in x.lower() for x in res["reasons"]), res["reasons"])
 
     def test_one_expression_per_view_and_entry_cap(self):
         self.ctx_at(ct(10, 0))
@@ -1086,15 +1085,6 @@ class TestFailClosed(unittest.TestCase):
         res, _ = self._eval(reg={"gamma": {"sign": "negative", "date": "2026-12-15"}, "vol_term": None})
         self.assertFalse(res["ok"]); self.assertTrue(any("VIX / VIX3M is unavailable" in x for x in res["reasons"]))
 
-    def test_walls_missing_or_one_sided_is_a_refusal_per_symbol(self):
-        res, _ = self._eval(data=FakeData(walls={}))
-        self.assertTrue(any("SPY gamma walls are unavailable" in x for x in res["reasons"]), res["reasons"])
-        res, _ = self._eval(data=FakeData(walls={"SPY": {"call_wall": 780.0, "put_wall": None}, "IWM": {"call_wall": 300.0, "put_wall": 230.0}}))
-        self.assertFalse(res["ok"])
-        res, _ = self._eval(data=FakeData(walls={"SPY": {"call_wall": 780.0, "put_wall": 620.0}}), sym="IWM")
-        self.assertFalse(res["ok"])
-        self.assertTrue(any("IWM gamma walls are unavailable" in x for x in res["reasons"]))
-
     def test_expected_move_missing_is_a_refusal(self):
         def no_em(r):
             r.ctx["SPY"]["em"] = None
@@ -1138,6 +1128,204 @@ class TestFailClosed(unittest.TestCase):
         self.assertEqual(rd.walls("SPY", ct(9, 40, day=date(2026, 12, 11)))["call_wall"], 710.0)
         self.assertIsNone(rd.walls("IWM", ct(9, 40, day=date(2026, 12, 11))))
 
+
+
+class TestWallsLogOnlyAndTakeProfit(unittest.TestCase):
+    """CIO firewall policy (Dec 15): walls are LOG-ONLY. Never a required input, an entry reason / filter, or an exit target.
+    Spread exits: 70% of max value or 0.5 x expected move in our favor (whichever first; a tighter ticket target wins), then
+    the structure stop, the 75-minute no-progress exit, the time stops. Wall distance is logged at entry and exit."""
+
+    def _pos(self, r, entry_px=700.0, em=8.0, target=None, direction="long", filled=ct(10, 0), entry_net=2.0, width_legs=(705, 710)):
+        plan = FB.build_vertical("SPY", S.next_trading_day(DAY), "C" if direction == "long" else "P", *width_legs)
+        tp, src = r.take_profit_level(direction, entry_px, em, target)
+        return {"cid": "W-1", "strategy": "x", "label": "x", "symbol": "SPY", "direction": direction, "plan": plan, "qty": 1,
+                "entry_net": entry_net, "worst_case": entry_net * 100, "filled_ct": filled.isoformat(), "filled_ts": filled.timestamp(),
+                "invalidate": {"op": "<", "level": 690.0} if direction == "long" else {"op": ">", "level": 710.0}, "target": target,
+                "tp_underlying": tp, "tp_source": src, "dte0": False, "be_armed": False,
+                "mae_mfe": {"entry": entry_net, "low": entry_net, "high": entry_net}, "exit_attempts": 0}
+
+    def _runner(self):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        r, br, d = make_runner(tmp.name)
+        r.start(ct(8, 30))
+        return r
+
+    # ---- walls are not an input, a filter or a target
+    def test_missing_or_partial_walls_never_block(self):
+        for walls in ({}, {"SPY": {"call_wall": 780.0, "put_wall": None}}, {"SPY": None, "IWM": None}):
+            tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+            r, br, d = make_runner(tmp.name, data=FakeData(walls=walls))
+            r.start(ct(8, 30)); r.now = ct(10, 0)
+            for s in D.SYMBOLS:
+                r.ctx[s] = r._context(s, ct(10, 0), full=True)
+            cand = {"cid": "WL-1", "source": "strategy", "strategy": "opening_range_break", "label": "t", "symbol": "SPY", "direction": "long",
+                    "right": "C", "dte": 1, "structure": "vertical", "trigger": {"op": ">", "level": 702.0, "kind": "close"},
+                    "invalidate": {"op": "<", "level": 690.0}, "target": None}
+            res = r.evaluate(cand, {"gamma": {"sign": "positive", "date": "2026-12-15"}, "vol_term": RI.vol_term(20, 21)}, ct(10, 0))
+            self.assertTrue(res["ok"], res["reasons"])
+            self.assertFalse(any("wall" in x.lower() for x in res["reasons"] + res["flags"]))
+
+    def test_wall_levels_are_not_in_the_required_input_text_or_the_overlay(self):
+        src = (HERE / "daily_paper_runner.py").read_text()
+        body = src.split("def _input_refusals")[1].split("def _plan")[0]
+        self.assertNotIn('"walls"', body); self.assertNotIn("call_wall", body)
+        self.assertNotIn("between the walls", src)
+
+    def test_strategy_targets_ignore_walls(self):
+        self.assertEqual(S._target(700.0, "long", 4.0, {"call_wall": 702.0, "zero_gamma": 701.0}), 704.0)
+        self.assertEqual(S._target(700.0, "short", 4.0, {"put_wall": 698.0}), 696.0)
+
+    def _replay(self, walls):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        d = FakeData(path=lambda i: 700.0 + (0.0 if i < 30 else 0.05 * (i - 30)), walls=walls)
+        rep = DR.run_replay(DAY, Path(tmp.name) / "replay", Path(tmp.name), data=d)
+        rows = [json.loads(l) for l in (Path(tmp.name) / "replay" / "trades.jsonl").read_text().splitlines()] if (Path(tmp.name) / "replay" / "trades.jsonl").exists() else []
+        trades = [{k: t.get(k) for k in ("cid", "entry_ct", "entry_net", "exit_ct", "exit_net", "exit_reason", "pnl")} for t in rep["trades"]]
+        return trades, rows
+
+    def test_wall_changes_do_not_change_entries_or_exits(self):
+        base, _ = self._replay({})                                                             # no walls at all
+        self.assertGreaterEqual(len(base), 1)
+        for walls in ({"SPY": {"call_wall": 701.0, "put_wall": 699.0}, "IWM": {"call_wall": 266.0, "put_wall": 264.0}},   # walls right at price
+                      {"SPY": {"call_wall": 900.0, "put_wall": 500.0}, "IWM": {"call_wall": 400.0, "put_wall": 100.0}},   # far away
+                      {"SPY": {"call_wall": 703.0, "put_wall": 640.0, "zero_gamma": 702.0}}):                             # a target-sized wall
+            t, _ = self._replay(walls)
+            self.assertEqual(t, base, walls)
+
+    def test_wall_distance_tags_logged_at_entry_and_exit(self):
+        trades, rows = self._replay({"SPY": {"call_wall": 710.0, "put_wall": 690.0}, "IWM": {"call_wall": 300.0, "put_wall": 230.0}})
+        self.assertGreaterEqual(len(rows), 1)
+        for row in rows:
+            for k in ("wall_tags_entry", "wall_tags_exit"):
+                tag = row[k]
+                for f in ("call_wall", "put_wall", "call_dist_pts", "put_dist_pts", "call_dist_em", "put_dist_em"):
+                    self.assertIn(f, tag)
+            e = row["wall_tags_entry"]
+            if row["symbol"] == "SPY":
+                self.assertAlmostEqual(e["call_dist_pts"], round(710.0 - e["price"], 2), places=2)
+                self.assertAlmostEqual(e["put_dist_pts"], round(e["price"] - 690.0, 2), places=2)
+                self.assertAlmostEqual(e["call_dist_em"], round(e["call_dist_pts"] / e["em"], 3), places=3)
+
+    def test_missing_walls_are_logged_as_none_and_the_trade_still_happens(self):
+        trades, rows = self._replay({})
+        self.assertGreaterEqual(len(rows), 1)
+        self.assertIsNone(rows[0]["wall_tags_entry"]["call_dist_pts"]); self.assertIsNone(rows[0]["wall_tags_exit"]["put_dist_em"])
+
+    # ---- take profit
+    def test_take_profit_level_is_half_an_expected_move_and_a_tighter_ticket_target_wins(self):
+        r = self._runner()
+        self.assertEqual(r.take_profit_level("long", 700.0, 8.0, None), (704.0, "0.5 expected move in our favor"))
+        self.assertEqual(r.take_profit_level("short", 700.0, 8.0, None)[0], 696.0)
+        self.assertEqual(r.take_profit_level("long", 700.0, 8.0, 702.0)[0], 702.0)            # tighter ticket target wins
+        self.assertEqual(r.take_profit_level("long", 700.0, 8.0, 710.0)[0], 704.0)            # looser ticket target does not
+        self.assertEqual(r.take_profit_level("long", 700.0, 8.0, 695.0)[0], 704.0)            # a target behind entry is ignored
+        self.assertEqual(r.take_profit_level("short", 700.0, 8.0, 698.0)[0], 698.0)
+        self.assertEqual(r.take_profit_level("short", 700.0, 8.0, 690.0)[0], 696.0)
+
+    def test_seventy_percent_of_max_value_target(self):
+        r = self._runner()
+        p = self._pos(r)                                   # width 5 -> 3.50
+        self.assertIsNone(r.exit_reason(p, 3.49, [], ct(10, 20)))
+        why = r.exit_reason(p, 3.50, [], ct(10, 20))
+        self.assertIn("70% of its 5 maximum", why)
+        self.assertIn("take profit", why)
+
+    def test_half_expected_move_target_on_a_five_minute_close(self):
+        r = self._runner()
+        p = self._pos(r)                                   # entry 700, EM 8 -> 704
+        self.assertIsNone(r.exit_reason(p, 3.0, [bar_at(10, 5, 703.9)], ct(10, 15)))
+        why = r.exit_reason(p, 3.0, [bar_at(10, 10, 704.0)], ct(10, 15))
+        self.assertIn("take profit", why); self.assertIn("0.5 expected move", why)
+        pt = self._pos(r, target=702.0)
+        self.assertIn("ticket's own target", r.exit_reason(pt, 3.0, [bar_at(10, 10, 702.1)], ct(10, 15)))
+        ps = self._pos(r, direction="short", width_legs=(695, 690), entry_net=2.0)
+        self.assertIn("take profit", r.exit_reason(ps, 3.0, [bar_at(10, 10, 695.9)], ct(10, 15)))
+
+    def test_whichever_comes_first(self):
+        r = self._runner()
+        p = self._pos(r)
+        self.assertIn("0.5 expected move", r.exit_reason(p, 3.2, [bar_at(10, 10, 704.5)], ct(10, 15)))   # EM first, value only 64%
+        self.assertIn("70%", r.exit_reason(self._pos(r), 3.6, [bar_at(10, 10, 702.0)], ct(10, 15)))        # value first, underlying only +2
+        # nothing reaches either target: the ticket / strategy level far away does not matter
+        far = self._pos(r, target=730.0)
+        self.assertIsNone(r.exit_reason(far, 3.0, [bar_at(10, 10, 703.0)], ct(10, 15)))
+
+    def test_exit_order_take_profit_structure_no_progress_time(self):
+        r = self._runner()
+        late = ct(11, 30)                                  # 90 minutes after the fill
+        p = self._pos(r)
+        self.assertIn("take profit", r.exit_reason(p, 3.6, [bar_at(11, 20, 689.0)], late))      # TP before everything else
+        p = self._pos(r)
+        self.assertIn("structure stop", r.exit_reason(p, 1.9, [bar_at(11, 20, 689.0)], late))   # structure stop before no-progress
+        p = self._pos(r)
+        self.assertIn("no progress in 75 minutes", r.exit_reason(p, 1.9, [], late))
+        p = self._pos(r, filled=ct(13, 55))
+        self.assertIn("exits in by 2:49", r.exit_reason(p, 2.3, [], ct(14, 49)))
+        self.assertIn("hard flat", r.exit_reason(p, 2.3, [], ct(14, 55)))
+        p0 = self._pos(r, filled=ct(13, 55)); p0["dte0"] = True
+        self.assertIn("flat by 2:45", r.exit_reason(p0, 2.3, [], ct(14, 45)))
+
+    # ---- RVOL is a ratio, never absolute IEX volume
+    def test_rvol_is_a_ratio_only(self):
+        d = FakeData()
+        cur = d.slot_curves("SPY")
+        b1 = d.bars("SPY", "1Min", ct(11, 0))
+        base = C.rvol_from_curve(b1, cur)
+        self.assertAlmostEqual(base, 1.0, places=3)
+        k = 1000.0                                                   # IEX is a slice of total volume: scale both sides together
+        b1k = [dict(b, v=b["v"] * k) for b in b1]
+        curk = [dict(c, avg_cum_volume=c["avg_cum_volume"] * k, avg_volume=c["avg_volume"] * k) for c in cur]
+        self.assertAlmostEqual(C.rvol_from_curve(b1k, curk), base, places=6)
+        self.assertAlmostEqual(C.rvol_from_curve(b1k, cur), base * k, places=3)          # only the ratio matters, not the level
+        em = C.em_from_iv(700, 20)
+        a = C.compute("SPY", b1, em, rvol_cum=base); b = C.compute("SPY", b1k, em, rvol_cum=C.rvol_from_curve(b1k, curk))
+        self.assertEqual(a["composite"], b["composite"])             # no absolute-volume input anywhere in the composite
+        self.assertEqual(a["grade"], b["grade"])
+
+    def test_no_absolute_volume_threshold_in_the_runner_or_strategies(self):
+        for f in ("daily_paper_runner.py", "_strategies.py"):
+            src = (HERE / f).read_text()
+            self.assertNotRegex(src, r'\["v"\]|get\("v"\)|avg_volume|avg_cum_volume|min_volume|MIN_VOLUME', f)
+        cur = C.slot_curves_from_bars([], DAY)
+        self.assertIsNone(cur)
+
+
+
+class TestTimeZonePinned(unittest.TestCase):
+    """The box clock may read UTC. Every time gate must use America/Chicago EXPLICITLY (DST-aware), never the box zone."""
+
+    def setUp(self):
+        self._tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"; time.tzset()
+
+    def tearDown(self):
+        if self._tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = self._tz
+        time.tzset()
+
+    def test_every_module_uses_america_chicago(self):
+        import _entry_gates as EG, _verticals as VV, _reduce_only as ROm, _order_gate as OGm
+        for mod in (C, D, DR, EG, VV, ROm, OGm):
+            tz = getattr(mod, "CT")
+            self.assertEqual(getattr(tz, "key", None), "America/Chicago", mod.__name__)
+            self.assertEqual(datetime(2026, 7, 15, 12, tzinfo=tz).utcoffset(), timedelta(hours=-5), mod.__name__)    # DST-aware
+            self.assertEqual(datetime(2026, 12, 15, 12, tzinfo=tz).utcoffset(), timedelta(hours=-6), mod.__name__)
+
+    def test_time_gates_read_utc_instants_as_chicago_winter_and_summer(self):
+        G = D._G
+        utc = timezone.utc
+        for y, m, d, off in ((2026, 12, 15, 6), (2026, 7, 15, 5)):
+            ok = G.time_gate(datetime(y, m, d, 14 + off, 29, tzinfo=utc), False)       # 14:29 CT
+            late = G.time_gate(datetime(y, m, d, 14 + off, 31, tzinfo=utc), False)     # 14:31 CT: no new risk
+            self.assertTrue(ok["ok"], (m, ok)); self.assertFalse(late["ok"], (m, late))
+            self.assertEqual(D.hm(datetime(y, m, d, 14 + off, 49, tzinfo=utc).astimezone(D.CT)), (14, 49))
+
+    def test_no_naive_local_clock_in_the_runner_modules(self):
+        for f in ("daily_paper_runner.py", "daily_paper_replay.py", "_composite.py", "_order_gate.py", "run_daily_paper.py", "_strategies.py"):
+            src = (HERE / f).read_text()
+            self.assertNotRegex(src, r"datetime\.now\(\)|date\.today\(\)|time\.localtime|datetime\.utcnow", f)
 
 
 class TestWrapper(unittest.TestCase):

@@ -49,17 +49,10 @@ def _cid(strategy: str, sym: str, direction: str, session: date, n: int = 1) -> 
     return f"{strategy.upper().replace('_', '-')}-{sym}-{direction.upper()}-{session.strftime('%m%d')}-{n}"
 
 
-def _target(c: float, direction: str, dist: float, walls: Optional[dict]) -> float:
-    """Price target = c +/- dist, pulled in to the nearest wall in the trade's direction when that is closer."""
+def _target(c: float, direction: str, dist: float, walls: Optional[dict] = None) -> float:
+    """Price target = c +/- dist (a fraction of the expected move). Walls are LOG-ONLY (CIO firewall policy, Dec 15): the
+    'walls' argument is accepted for call compatibility and is deliberately ignored."""
     t = c + dist if direction == "long" else c - dist
-    for k in ("call_wall", "put_wall", "zero_gamma"):
-        w = (walls or {}).get(k)
-        if w is None:
-            continue
-        if direction == "long" and c < w < t:
-            t = w
-        if direction == "short" and t < w < c:
-            t = w
     return round(t, 2)
 
 
@@ -80,7 +73,7 @@ def _base(strategy, sym, direction, session, trigger_level, invalidate, target, 
 
 def strategy_candidates(sym: str, comp: Dict[str, Any], walls: Optional[dict], session: date, now: datetime,
                         bars5: List[dict]) -> List[dict]:
-    """Rule-based setups for one symbol from its OWN composite / bars / walls (never another symbol's data)."""
+    """Rule-based setups for one symbol from its OWN composite / bars (never another symbol's data). 'walls' is log-only and unused."""
     out: List[dict] = []
     if comp.get("composite") is None:
         return out

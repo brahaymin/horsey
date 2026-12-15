@@ -35,7 +35,7 @@ import time
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -55,6 +55,8 @@ CHECKPOINTS = ("09:00", "10:30", "12:00", "13:00", "14:00", "14:30")
 NO_NEW_RISK = (14, 30)
 ZERO_DTE_FLAT = (14, 45)
 EXITS_IN = (14, 49)
+TP_MAX_VALUE_FRACTION = 0.70          # take profit at 70% of the spread's max value (width x 100 per spread)
+TP_EM_FRACTION = 0.5                  # ... or at 0.5 x expected move in our favor from entry, whichever comes first
 HARD_FLAT = (14, 55)
 SESSION_END = (15, 0)
 PER_TICKET_CAP = 550.0
@@ -668,7 +670,10 @@ class DailyPaperRunner:
         if b5:
             ctx["open"] = float(b5[0]["o"]); ctx["price"] = float(b5[-1]["c"])
         if full:
-            ctx["walls"] = self.data.walls(sym, now)
+            try:
+                ctx["walls"] = self.data.walls(sym, now)         # LOG-ONLY: a failure or a missing wall never blocks anything
+            except Exception:
+                ctx["walls"] = None
             # the day's expected move is fixed at its first successful read (1.25 x ATM straddle) so the boundary
             # levels do not wander and re-fire touch events every scoring
             fixed = (self.st.setdefault("em_fixed", {})).get(sym)
@@ -715,10 +720,7 @@ class DailyPaperRunner:
     def _level_touches(self, sym: str, new_bars: List[dict]) -> List[str]:
         c = self.ctx.get(sym) or {}
         lv = {}
-        for k, name in (("call_wall", "call wall"), ("put_wall", "put wall"), ("zero_gamma", "zero gamma")):
-            v = (c.get("walls") or {}).get(k)
-            if v is not None:
-                lv[name] = float(v)
+        # walls / zero gamma are LOG-ONLY (CIO firewall policy): they never trigger a re-score. Expected-move edges do.
         eb = c.get("em_bounds")
         if eb:
             lv["upper expected-move edge"] = eb["upper"]; lv["lower expected-move edge"] = eb["lower"]
@@ -811,23 +813,10 @@ class DailyPaperRunner:
             R.append(sg["reason"] + (" (tickets are never converted to another structure)" if cand["source"] == "ticket" else ""))
         # gamma regime overlays (SqueezeMetrics prior-day GEX; our GEX is levels only)
         gsign = (regime.get("gamma") or {}).get("sign")
-        walls = ctx.get("walls") or {}
         if gsign is None:
             flags.append("gamma regime unavailable")
         elif gsign == "negative" and cand.get("fade"):
             qty_cap = 1; flags.append("negative gamma: fades capped at 1 contract")
-        elif gsign == "positive" and not cand.get("fade"):
-            cw, pw, px = walls.get("call_wall"), walls.get("put_wall"), ctx.get("price")
-            if cw is None or pw is None:
-                R.append("positive gamma and walls unavailable: trend setups need the walls check")
-            elif px is not None and min(cw, pw) < px < max(cw, pw):
-                f = comp.get("factors") or {}
-                d = 1 if cand["direction"] == "long" else -1
-                held = f.get("opening_range_state") == d or f.get("initial_balance_state") == d
-                if comp.get("grade") != "TRADE" or not held:
-                    R.append("positive gamma between the walls: needs a TRADE-grade composite and a held range break")
-        if not walls:
-            flags.append(f"{sym} walls unavailable")
         # vetoes (paper: flag + 1-contract cap; spec 3.3)
         x = comp.get("composite")
         if x is not None and abs(x) >= C.LEAN_CUT and (1 if cand["direction"] == "long" else -1) != (1 if x > 0 else -1):
@@ -857,8 +846,9 @@ class DailyPaperRunner:
     def _input_refusals(self, sym: str, ctx: dict, comp: dict, regime: dict, now: datetime) -> List[str]:
         """FAIL CLOSED: a missing, stale or look-ahead-refused required input blocks arming (plain reason), it is never
         treated as neutral. Required: fresh bars, the 8-factor composite (incl. relative volume), SqueezeMetrics prior-day
-        GEX (fresh), VIX / VIX3M, this symbol's own walls (today's), the straddle expected move; option quotes are checked
-        when the contract is priced. By design NOT required (not inputs to the composite): breadth, NYSE TICK, cumulative delta."""
+        GEX (fresh), VIX / VIX3M, the straddle expected move; option quotes are checked when the contract is priced.
+        By design NOT required: breadth, NYSE TICK, cumulative delta (not composite inputs) and WALLS (log-only, CIO
+        firewall policy Dec 15: a missing wall never blocks, is never an entry reason, filter or exit target)."""
         out: List[str] = []
         b5 = ctx.get("bars5") or []
         if not b5:
@@ -880,9 +870,6 @@ class DailyPaperRunner:
                 out.append(f"SqueezeMetrics gamma is stale (latest {g.get('date')}, need {want})")
         if not regime.get("vol_term"):
             out.append("VIX / VIX3M is unavailable")
-        w = ctx.get("walls") or {}
-        if w.get("call_wall") is None or w.get("put_wall") is None:
-            out.append(f"{sym} gamma walls are unavailable or not today's")
         if not ctx.get("em"):
             out.append(f"{sym} expected move is unavailable (no at-the-money straddle quote)")
         return out
@@ -1301,7 +1288,13 @@ class DailyPaperRunner:
         self.ledger.mark(cid, "entered", "filled on a completed 5m close trigger")
         self.st["armed"].pop(cid, None)
         self.st["entries"] += 1
+        _ectx = self.ctx.get(cand["symbol"]) or {}
+        _epx = evidence["bar"].get("c")
+        _eem = (_ectx.get("em") or {}).get("em")
+        _tp, _tps = self.take_profit_level(cand["direction"], float(_epx) if _epx is not None else None, _eem, cand.get("target"))
         pos = {"cid": cid, "strategy": cand["strategy"], "label": cand.get("label"), "symbol": cand["symbol"],
+               "entry_px": _epx, "em_entry": _eem, "tp_underlying": _tp, "tp_source": _tps,
+               "wall_tags_entry": self.wall_tags(cand["symbol"], float(_epx) if _epx is not None else None, _eem),
                "direction": cand["direction"], "plan": plan, "qty": fq, "entry_net": round(fill_px, 4),
                "worst_case": V.worst_case(fill_px, fq), "filled_ct": now.isoformat(timespec="seconds"), "filled_ts": fill_ts,
                "invalidate": cand.get("invalidate"), "target": cand.get("target"),
@@ -1355,36 +1348,80 @@ class DailyPaperRunner:
             self.log("FILL_LOG_FAILED", err=str(e)[:120])
 
     # ------------------------------------------------------------ exits
+    # ------------------------------------------------------------ wall tags (LOG-ONLY)
+    def wall_tags(self, sym: str, price: Optional[float], em: Optional[float]) -> dict:
+        """Distance to the call and put wall in points and as a fraction of the expected move. Recorded on the trade; never an
+        input to any entry or exit decision (CIO firewall policy, Dec 15). Missing wall -> None values, nothing blocked."""
+        w = ((self.ctx.get(sym) or {}).get("walls")) or {}
+        cw, pw = w.get("call_wall"), w.get("put_wall")
+        out: Dict[str, Any] = {"call_wall": cw, "put_wall": pw, "price": price, "em": em, "call_dist_pts": None, "put_dist_pts": None,
+                               "call_dist_em": None, "put_dist_em": None}
+        try:
+            if price is not None and cw is not None:
+                out["call_dist_pts"] = round(float(cw) - float(price), 2)
+            if price is not None and pw is not None:
+                out["put_dist_pts"] = round(float(price) - float(pw), 2)
+            if em:
+                for k in ("call", "put"):
+                    if out[k + "_dist_pts"] is not None:
+                        out[k + "_dist_em"] = round(out[k + "_dist_pts"] / float(em), 3)
+        except (TypeError, ValueError):
+            pass
+        return out
+
+    @staticmethod
+    def take_profit_level(direction: str, entry_px: Optional[float], em: Optional[float], ticket_target: Optional[float]) -> Tuple[Optional[float], str]:
+        """Underlying take-profit: entry +/- 0.5 x expected move; the ticket's own target replaces it only when it is
+        TIGHTER (closer to entry in our favor). Never a wall."""
+        if entry_px is None or not em:
+            return (ticket_target, "ticket target") if ticket_target is not None else (None, "")
+        sgn = 1 if direction == "long" else -1
+        lvl, src = entry_px + sgn * TP_EM_FRACTION * float(em), f"{TP_EM_FRACTION:g} expected move in our favor"
+        if ticket_target is not None and sgn * (ticket_target - entry_px) > 0 and sgn * (ticket_target - lvl) < 0:
+            lvl, src = float(ticket_target), "the ticket's own target (tighter)"
+        return round(lvl, 2), src
+
     def exit_reason(self, pos: dict, value: Optional[float], bars: List[dict], now: datetime) -> Optional[str]:
+        """Spread exit order (CIO, Dec 15): 1) take profit: net spread value >= 70% of its max value (the width) OR the
+        underlying 0.5 x expected move in our favor from entry (a tighter ticket target wins), whichever comes first;
+        2) the structure stop (and the -60% catastrophe stop); 3) the 75-minute no-progress exit; 4) the time stops
+        (14:45 0DTE, in by 14:49, flat by 14:55). No wall targets."""
         t = hm(now)
+        e = pos["entry_net"]
+        plan = pos.get("plan") or {}
+        width = plan.get("width")
+        if value is not None:
+            mm = pos["mae_mfe"]; mm["low"] = min(mm["low"], value); mm["high"] = max(mm["high"], value)
+            if width and plan.get("structure") == "vertical" and value >= TP_MAX_VALUE_FRACTION * float(width) - 1e-9:
+                return f"take profit: spread value {value:.2f} reached 70% of its {float(width):g} maximum"
+        tp, tp_src = pos.get("tp_underlying"), pos.get("tp_source") or ""
+        for b in bars:
+            if TI.bar_end_ts(b) <= pos["filled_ts"]:
+                continue
+            c = float(b["c"])
+            if tp is not None and ((pos["direction"] == "long" and c >= tp) or (pos["direction"] == "short" and c <= tp)):
+                return f"take profit: 5m close {c:g} reached {tp:g} ({tp_src})"
+            inv = pos.get("invalidate")
+            if inv and ((inv["op"] == "<" and c < inv["level"]) or (inv["op"] == ">" and c > inv["level"])):
+                return f"structure stop: 5m close {c:g} through {inv['level']:g}"
+        if value is not None:
+            if value <= CATA_RATIO * e:
+                return "catastrophe stop (-60% of the debit)"
+            if value >= TRAIL_TRIGGER * e:
+                pos["be_armed"] = True
+            if now.timestamp() - pos["filled_ts"] >= NO_PROGRESS_MIN * 60 and value <= e:
+                return "no progress in 75 minutes"
         if t >= HARD_FLAT:
             return "hard flat 2:55 PM"
         if t >= EXITS_IN:
             return "exits in by 2:49 PM"
         if pos.get("dte0") and t >= ZERO_DTE_FLAT:
             return "same-day contract flat by 2:45 PM"
-        e = pos["entry_net"]
-        if value is not None:
-            mm = pos["mae_mfe"]; mm["low"] = min(mm["low"], value); mm["high"] = max(mm["high"], value)
-            if value <= CATA_RATIO * e:
-                return "catastrophe stop (-60% of the debit)"
-            if value >= TRAIL_TRIGGER * e:
-                pos["be_armed"] = True
+        if value is not None:                      # older profit protection, kept (it only ever exits earlier)
             if t >= AFTERNOON and value >= TRAIL_TRIGGER * e:
                 return "afternoon target (+50%)"
             if pos.get("be_armed") and value <= e:
                 return "breakeven stop after +50%"
-            if now.timestamp() - pos["filled_ts"] >= NO_PROGRESS_MIN * 60 and value <= e:
-                return "no progress in 75 minutes"
-        for b in bars:
-            if TI.bar_end_ts(b) <= pos["filled_ts"]:
-                continue
-            c = float(b["c"])
-            inv, tgt = pos.get("invalidate"), pos.get("target")
-            if inv and ((inv["op"] == "<" and c < inv["level"]) or (inv["op"] == ">" and c > inv["level"])):
-                return f"structure stop: 5m close {c:g} through {inv['level']:g}"
-            if tgt is not None and ((pos["direction"] == "long" and c >= tgt) or (pos["direction"] == "short" and c <= tgt)):
-                return f"target {tgt:g} reached on a 5m close"
         return None
 
     def manage_exits(self, now: datetime, new_bars: Dict[str, List[dict]], killed: Optional[dict]) -> None:
@@ -1490,6 +1527,8 @@ class DailyPaperRunner:
             self.st["positions"] = [p for p in self.st["positions"] if p["cid"] != pos["cid"]]
         pnl = round((exit_net - pos["entry_net"]) * pos["qty"] * 100.0, 2)
         pos = dict(pos) if keep_open else pos
+        _xc = self.ctx.get(pos["symbol"]) or {}
+        pos["wall_tags_exit"] = self.wall_tags(pos["symbol"], _xc.get("price"), pos.get("em_entry") or (_xc.get("em") or {}).get("em"))
         pos.update(exit_net=round(exit_net, 4), exit_ct=now.isoformat(timespec="seconds"), exit_reason=reason, pnl=pnl,
                    external=external)
         pos.pop("pending_exit", None)
@@ -1510,7 +1549,9 @@ class DailyPaperRunner:
                "entry_price": pos["entry_net"], "exit_price": pos.get("exit_net"), "realized_pnl_dollars": pnl,
                "worst_case_usd": pos["worst_case"], "exit_reason": pos.get("exit_reason"),
                "outcome": "win" if pnl > 0 else ("loss" if pnl < 0 else "flat"),
-               "contract_label": plan_label(pos["plan"]), "mae_mfe": pos.get("mae_mfe"), **tags}
+               "contract_label": plan_label(pos["plan"]), "mae_mfe": pos.get("mae_mfe"),
+               "wall_tags_entry": pos.get("wall_tags_entry"), "wall_tags_exit": pos.get("wall_tags_exit"),   # log-only tags
+               "take_profit_underlying": pos.get("tp_underlying"), "take_profit_basis": pos.get("tp_source"), **tags}
         self.track_path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.track_path, "a") as f:
             f.write(json.dumps(row, default=str) + "\n")

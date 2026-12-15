@@ -23,7 +23,11 @@ from typing import Any, Dict, List, Optional
 LOCK_PATH = "/tmp/horsey_daily_paper_runner.lock"
 LIVE_WINDOW_SEC = 15 * 60
 LOG_NAME = "manual_order_gate.jsonl"
-CT = timezone(timedelta(hours=-6), "CT")
+try:
+    from zoneinfo import ZoneInfo
+    CT = ZoneInfo("America/Chicago")
+except Exception:                                   # pragma: no cover
+    CT = timezone(timedelta(hours=-6), "CT")
 
 
 def _root(root: Optional[Any] = None) -> Path:
