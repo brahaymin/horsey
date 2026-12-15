@@ -1069,7 +1069,21 @@ def build_alpaca_paper_order(ticket, occ_symbol=None, expiration=None, strike=No
     return payload
 
 
-def alpaca_stage_ticket(ticket_id, dry_run=True, submit_paper=False, expiration=None, strike=None, occ_symbol=None):
+def _order_gate(action, ceo_directed=False, detail=""):
+    """Manual paper-order commands refuse while the kill flag is set or the daily paper runner is active, unless run with
+    --ceo-directed (logged). See scripts/_order_gate.py."""
+    import importlib.util
+    _sd = os.path.dirname(os.path.abspath(__file__))
+    if _sd not in sys.path:
+        sys.path.insert(0, _sd)
+    spec = importlib.util.spec_from_file_location("_order_gate", os.path.join(_sd, "_order_gate.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.enforce(action, ceo_directed=ceo_directed, detail=detail, root=ROOT)
+
+
+def alpaca_stage_ticket(ticket_id, dry_run=True, submit_paper=False, expiration=None, strike=None, occ_symbol=None,
+                        ceo_directed=False):
     ticket, rows = _blotter_ticket(ticket_id)
     if not ticket:
         raise SystemExit(f"ERROR: ticket {ticket_id} not found in {BLOTTER}")
@@ -1080,6 +1094,7 @@ def alpaca_stage_ticket(ticket_id, dry_run=True, submit_paper=False, expiration=
     ticket["alpaca_host_lock"] = ALPACA_PAPER_HOST
 
     if submit_paper and not dry_run:
+        _order_gate("manual paper order from the staging command", ceo_directed, f"ticket {ticket_id}")   # raises when blocked
         # Transmit ONLY to paper host after re-checking lock + firewall
         assert_paper_host(payload["host"])
         if payload["host"] != ALPACA_PAPER_HOST:
@@ -1540,6 +1555,8 @@ def main(argv=None):
     astg.add_argument("--expiration")
     astg.add_argument("--strike", type=float)
     astg.add_argument("--occ-symbol")
+    astg.add_argument("--ceo-directed", action="store_true",
+                      help="Override the kill-flag / daily-runner gate on the CEO's explicit instruction (every use is logged)")
 
     art = sp.add_parser("alpaca-rth-tick", help="RTH auto-exec tick for conditional_preapproved Alpaca Paper tickets")
     art.add_argument("--force-sim", action="store_true",
@@ -1548,6 +1565,8 @@ def main(argv=None):
                      help="Rebuild vault/state.enc.json and git push when execution state changes")
     art.add_argument("--ticket-orders", action="store_true",
                      help="Legacy: let this tick place paper ticket orders. Default OFF: the daily paper runner is the only order path")
+    art.add_argument("--ceo-directed", action="store_true",
+                     help="With --ticket-orders: override the kill-flag / daily-runner gate on the CEO's explicit instruction (logged)")
     art.add_argument("--ensure-watcher", action="store_true",
                      help="Spawn alpaca_rth_watcher.py detached if RTH window and lock free")
 
@@ -1651,6 +1670,7 @@ def main(argv=None):
         result = alpaca_stage_ticket(
             a.ticket_id, dry_run=dry, submit_paper=a.submit_paper,
             expiration=a.expiration, strike=a.strike, occ_symbol=a.occ_symbol,
+            ceo_directed=bool(getattr(a, "ceo_directed", False)),
         )
         print(json.dumps(result, indent=2)); maybe_rebuild_vault_state()
         return 0
@@ -1661,6 +1681,7 @@ def main(argv=None):
         _spec.loader.exec_module(rth)
         pe = sys.modules[__name__]
         if getattr(a, "ticket_orders", False):
+            _order_gate("manual paper ticket orders from the engine tick", bool(getattr(a, "ceo_directed", False)), "alpaca-rth-tick")
             os.environ["HORSEY_ENGINE_TICKET_ORDERS"] = "1"
         result = rth.alpaca_rth_tick(
             pe,
