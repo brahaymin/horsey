@@ -20,6 +20,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_option_path as T  # noqa: E402  (sets HORSEY_ROOT to a temp dir)
 
 rth, pe = T.rth, T.pe
+# These fixtures exercise the legacy single-leg paper mechanics; the debit-vertical default (ON in production) and its
+# single-leg structure gate are covered in test_rth_verticals.py.
+rth.ENGINE_DEFAULTS["paper_vertical_default"] = False
 CT, bar, at, Broker, CALL, STOCK = T.CT, T.bar, T.at, T.Broker, T.CALL, T.STOCK
 ROOT = T._TMP
 DAY_S = "2030-11-08"

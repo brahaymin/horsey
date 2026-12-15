@@ -362,6 +362,10 @@ ENGINE_DEFAULTS: Dict[str, Any] = {
     # pod/risk/limits.json -> paper_engine turns it on, and it only ever adds the $550 worst-case cap on paper.
     "stop_policy_v2": False,
     "paper_universe": ["SPY", "IWM"],
+    # Debit verticals as the DEFAULT paper options structure (CIO decision Dec 11 2026, P0 Dec 13/15). Tightening:
+    # paper single legs need |composite| >= 0.89 + a confirmed trend (0DTE before noon) and the paper entry gates
+    # (time window, FOMC, month-end half, one expression per view, $550/$825 caps) apply. ON unless a literal false.
+    "paper_vertical_default": True,
 }
 
 
@@ -397,6 +401,7 @@ def engine_config() -> Dict[str, Any]:
     cfg["paper_min_one_contract"] = cfg.get("paper_min_one_contract") is True
     cfg["stop_policy_v2"] = cfg.get("stop_policy_v2") is True
     cfg["paper_universe"] = _pm().universe_symbols(cfg)
+    cfg["paper_vertical_default"] = cfg.get("paper_vertical_default") is not False
     return cfg
 
 
@@ -1720,6 +1725,398 @@ def in_trade_invalidation(rules: dict, or_info: dict, bars_5m: List[dict]) -> Tu
     return False, "", lvl
 
 
+# ---------------------------------------------------------------------------
+# Paper debit verticals (CIO P0, Dec 13/15 2026). Paper only: is_paper_context() must be true. A vertical ticket is an
+# option ticket (instrument option_call / option_put, direction long = long the spread) with structure "vertical",
+# strike = long strike, short_strike, option_expiration, entry/stop/target1 as NET spread values. Its two legs never
+# change (scripts/_ticket_integrity.py); it is opened with one Alpaca mleg order and closed with one reduce-only mleg.
+# ---------------------------------------------------------------------------
+_SIBLINGS: Dict[str, Any] = {}
+FILL_LOG = ROOT / "pod" / "ledger" / "paper_fills.jsonl"
+VERTICAL_STRUCTURES = ("vertical", "debit_vertical", "bull_call", "bear_put")
+
+
+def _sib(name: str):
+    if name not in _SIBLINGS:
+        import importlib.util
+        if name in sys.modules:
+            _SIBLINGS[name] = sys.modules[name]
+        else:
+            sp = importlib.util.spec_from_file_location(name, str(Path(__file__).resolve().parent / f"{name}.py"))
+            mod = importlib.util.module_from_spec(sp)
+            sys.modules.setdefault(name, mod)
+            sp.loader.exec_module(mod)
+            _SIBLINGS[name] = mod
+    return _SIBLINGS[name]
+
+
+def _vx():
+    return _sib("_verticals")
+
+
+def _eg():
+    return _sib("_entry_gates")
+
+
+def _fl():
+    return _sib("_fill_log")
+
+
+def is_vertical_ticket(ticket: dict) -> bool:
+    return str(ticket.get("structure") or "").strip().lower() in VERTICAL_STRUCTURES
+
+
+def vertical_direction(ticket: dict) -> Optional[str]:
+    st = str(ticket.get("structure") or "").strip().lower()
+    right = _option_right(ticket)
+    d = {"call": "bull_call", "put": "bear_put"}.get(right or "")
+    if st in ("bull_call", "bear_put") and d and st != d:
+        return None          # structure and right disagree: never guess
+    return d
+
+
+def vertical_legs(ticket: dict) -> Optional[Tuple[str, str]]:
+    """(long_occ, short_occ) from the ticket's own explicit fields; None if anything is missing or inconsistent."""
+    d = vertical_direction(ticket)
+    sym = str(ticket.get("symbol") or "").upper()
+    exp = ticket.get("option_expiration") or ticket.get("expiry")
+    kl = _num(ticket.get("strike") if ticket.get("strike") is not None else ticket.get("long_strike"))
+    ks = _num(ticket.get("short_strike"))
+    if not (d and sym and exp and kl and ks):
+        return None
+    r = "C" if d == "bull_call" else "P"
+    try:
+        lo, sh = _vx().occ_symbol(sym, exp, r, kl), _vx().occ_symbol(sym, exp, r, ks)
+    except Exception:
+        return None
+    legs = ticket.get("legs")
+    if legs:
+        try:
+            got = {str(l.get("side")): str(l.get("occ") or l.get("symbol")).upper() for l in legs}
+        except Exception:
+            return None
+        if len(legs) != 2 or got.get("long") != lo or got.get("short") != sh:
+            return None
+    return lo, sh
+
+
+def vertical_ticket_problem(ticket: dict) -> Optional[str]:
+    if vertical_direction(ticket) is None:
+        return "vertical direction unknown (needs a call or put right that matches the structure)"
+    legs = vertical_legs(ticket)
+    if not legs:
+        return "vertical legs not fully specified (symbol, expiry, long strike, short strike) or legs disagree"
+    sym = str(ticket.get("symbol") or "").upper()
+    kl, ks = _num(ticket.get("strike") if ticket.get("strike") is not None else ticket.get("long_strike")), _num(ticket.get("short_strike"))
+    rng = _vx().WIDTH_RANGE.get(sym)
+    w = abs(ks - kl)
+    if rng is None or not (rng[0] - 1e-9 <= w <= rng[1] + 1e-9):
+        return f"vertical width {w:g} outside the allowed range for {sym}"
+    if (vertical_direction(ticket) == "bull_call") != (ks > kl):
+        return "vertical short strike is on the wrong side of the long strike"
+    return None
+
+
+def _paper_open_tickets(exclude: Optional[str] = None) -> List[dict]:
+    out = []
+    for t in blotter_rows():
+        if t.get("status") in ACTIVE_STATUSES and t.get("ticket_id") != exclude:
+            row = dict(t)
+            if row.get("worst_case") is None and not _is_stock(row):
+                try:
+                    row["worst_case"] = round(float(row.get("entry")) * int(row.get("quantity")) * 100, 2)
+                except Exception:
+                    pass
+            out.append(row)
+    return out
+
+
+def _gate_view(ticket: dict) -> dict:
+    """The ticket as the gates read it: verticals get their underlying + spread direction, open rows their status."""
+    v = dict(ticket)
+    v.setdefault("underlying", (ticket.get("symbol") or "").upper())
+    if is_vertical_ticket(ticket):
+        v["direction"] = vertical_direction(ticket) or ""
+    else:
+        r = _option_right(ticket)
+        if r:
+            v["direction"] = r
+    v.setdefault("status", "armed")
+    return v
+
+
+def paper_entry_gates(ticket: dict, now: datetime) -> Dict[str, Any]:
+    """Paper entry gates (time window, FOMC, structure, one expression per view, month-end half).
+    Returns {"action": "ok"|"hold"|"skip", "why", "plain", "size_factor", "size_reason"}."""
+    eg = _eg()
+    exp = eg.ticket_expiry(ticket)
+    zero = bool(exp and exp == now.date())
+    tg = eg.time_gate(now, zero)
+    if not tg:
+        return {"action": "hold", "why": "Time window: " + tg["reason"], "code": tg["code"]}
+    fb = eg.fomc_blackout(now)
+    if not fb:
+        return {"action": "hold", "why": fb["reason"], "code": fb["code"]}
+    if not _is_stock(ticket):
+        comp = ticket.get("composite")
+        sg = eg.structure_gate(ticket if not is_vertical_ticket(ticket) else {**ticket, "structure": "vertical"},
+                               comp, ticket.get("trend_confirmed") is True, now_ct=now)
+        if not sg:
+            return {"action": "skip", "why": sg["reason"] + " The ticket was not changed.", "code": sg["code"],
+                    "plain": "Skipped: single-leg option is not trend-grade; debit verticals are the paper default"}
+        ov = eg.one_expression_per_view([_gate_view(t) for t in _paper_open_tickets(ticket.get("ticket_id"))], _gate_view(ticket))
+        if not ov:
+            return {"action": "hold", "why": ov["reason"], "code": ov["code"]}
+    me = eg.month_end_half(now)
+    return {"action": "ok", "why": "paper entry gates pass", "size_factor": me["factor"],
+            "size_reason": me["reason"] if me["factor"] < 1.0 else None}
+
+
+def vertical_quotes(pe, legs: Tuple[str, str]) -> Tuple[Optional[dict], str]:
+    qs = {}
+    for i, occ in enumerate(legs):
+        q, why = option_live_quote(pe, occ)
+        if q is None:
+            q, why = option_live_quote(pe, occ)
+        if q is None:
+            return None, f"{'long' if i == 0 else 'short'} leg quote unavailable ({why})"
+        qs[occ] = q
+    return qs, "ok"
+
+
+def reprice_vertical_ticket(pe, t: dict, rules: dict, spot: Optional[float], now: datetime,
+                            cfg: dict) -> Tuple[Optional[dict], str, str]:
+    """Arm-time reprice of a vertical from live quotes on its OWN two legs (never other strikes).
+    entry = net mid; stop / target1 keep their staged ratios to the staged entry; target1 stays below the width.
+    Checks: long-leg spread within option_max_spread_pct (same as a single), short leg two-sided, expected-move gate
+    (breakeven <= 0.70 x EM from the ATM straddle at the long strike, unless trend confirmed), premium-stop gate.
+    Returns (fields, why, plain) or (None, why, plain) to void."""
+    vx, eg = _vx(), _eg()
+    legs = vertical_legs(t)
+    if not legs:
+        return None, "vertical legs unresolved", "Voided: spread legs not fully specified"
+    qs, why = vertical_quotes(pe, legs)
+    if qs is None:
+        return None, why, "Voided: quote stale or spread too wide"
+    lq, sq = qs[legs[0]], qs[legs[1]]
+    lmid = (lq["bid"] + lq["ask"]) / 2 if lq["ask"] >= lq["bid"] > 0 else None
+    if lmid is None or (lq["ask"] - lq["bid"]) / lmid * 100 > float(cfg.get("option_max_spread_pct") or 5.0):
+        return None, "long leg spread too wide or one-sided", "Voided: quote stale or spread too wide"
+    d = vertical_direction(t)
+    kl = _num(t.get("strike") if t.get("strike") is not None else t.get("long_strike"))
+    ks = _num(t.get("short_strike"))
+    spec = vx.build_vertical(t.get("symbol"), d, t.get("option_expiration") or t.get("expiry"), kl, ks, 1,
+                             {legs[0]: lq, legs[1]: sq}, ticket_id=t.get("ticket_id"))
+    if not spec["ok"]:
+        return None, "; ".join(spec["reasons"]), "Voided: spread cannot be priced as a valid debit"
+    entry = float(spec["net_debit"])
+    try:
+        se, ss, st = float(t["staged_entry"]), float(t["staged_stop"]), float(t["staged_target1"])
+    except Exception:
+        return None, "staged entry/stop/target missing", "Voided: ticket prices missing"
+    if not (0 < ss < se < st):
+        return None, "staged stop < entry < target order broken", "Voided: ticket prices inconsistent"
+    stop = round(entry * ss / se, 2)
+    tgt = round(min(entry * st / se, spec["width"] - 0.01), 2)
+    if not (0 < stop < entry < tgt):
+        return None, "repriced stop/target collapse onto the entry", "Voided: spread too cheap or too rich to manage"
+    trend = t.get("trend_confirmed") is True
+    if spot is not None:
+        other = vx.occ_symbol(t.get("symbol"), spec["expiry"], "P" if d == "bull_call" else "C", kl)
+        oq, owhy = option_live_quote(pe, other)
+        omid = (oq["bid"] + oq["ask"]) / 2 if (oq and oq["ask"] >= oq["bid"] > 0) else None
+        em = eg.em_from_straddle(lmid + omid) if omid else None
+        g = eg.expected_move_gate(vx.breakeven_move(spec, spot), em, trend)
+        if not g:
+            return None, "Expected move: " + g["reason"], "Voided: breakeven too far for the expected move"
+        stp_u = underlying_working_stop(t, rules, spot)
+        if stp_u is not None:
+            fl = _fl()
+            T = fl.years_to_expiry(now, spec["expiry"])
+            iv = fl.implied_vol(lmid, spot, kl, T, d == "bull_call")
+            mv = eg.vertical_stop_underlying_move(spec, spot, stop, (iv or 0) * 100, T) if iv else None
+            pg = eg.premium_stop_gate(mv, abs(spot - stp_u))
+            if not pg:
+                return None, "Premium stop: " + pg["reason"], "Voided: premium stop too tight versus the chart stop"
+    spec_out = {k: spec[k] for k in ("structure", "direction", "underlying", "expiry", "right", "legs", "long", "short",
+                                     "width", "net_debit", "natural_debit", "breakeven", "ticket_id") if k in spec}
+    return ({"entry": entry, "stop": stop, "target1": tgt, "target2": None, "vertical_spec": spec_out,
+             "arm_reprice": {"net_mid": entry, "natural": spec["natural_debit"], "width": spec["width"]}},
+            "ok", "")
+
+
+def submit_vertical_paper(pe, ticket: dict) -> Dict[str, Any]:
+    """One mleg order on the PAPER host for the ticket's own two legs at the net mid limit."""
+    tid = ticket["ticket_id"]
+    pe.assert_paper_host(pe.ALPACA_PAPER_HOST)
+    spec = dict(ticket["vertical_spec"], qty=int(ticket["quantity"]), ok=True, reasons=[])
+    body = _vx().mleg_order_payload(spec, float(ticket["entry"]))
+    body["client_order_id"] = client_order_id(tid)
+    resp = pe.alpaca_request("POST", pe.ALPACA_PAPER_HOST, "/v2/orders", body=body)
+    oid = resp.get("id") if isinstance(resp, dict) else None
+    st = resp.get("status") if isinstance(resp, dict) else "submitted"
+    rewrite_blotter_ticket(tid, lambda t: {**t, "status": "submitted_paper", "alpaca_order_id": oid, "alpaca_status": st,
+                                           "alpaca_submitted_ct": _iso_ct(), "alpaca_paper_payload": {"order": body},
+                                           "vertical_spec": ticket.get("vertical_spec")})
+    return {"mode": "submitted_paper", "payload": {"order": body}, "response": {"id": oid, "status": st}}
+
+
+def _vertical_marks(pe, legs: Tuple[str, str]) -> Tuple[Optional[dict], Dict[str, Any]]:
+    """Raw snapshots for both legs (one data call) -> (net marks, snapshots)."""
+    try:
+        d = pe.alpaca_request("GET", pe.ALPACA_DATA_HOST, "/v1beta1/options/snapshots",
+                              params={"symbols": ",".join(legs), "feed": "indicative"}, timeout=15) or {}
+        snaps = d.get("snapshots") or {}
+    except Exception:
+        return None, {}
+    vx = _vx()
+    lq, sq = vx.quote_of(snaps.get(legs[0])), vx.quote_of(snaps.get(legs[1]))
+    if lq["mid"] is None or sq["mid"] is None:
+        return None, snaps
+    return {"mid": round(lq["mid"] - sq["mid"], 4), "bid": round(lq["bid"] - sq["ask"], 4)}, snaps
+
+
+def _log_vertical_fill(ticket: dict, legs: Tuple[str, str], snaps: dict, spot: Optional[float], event: str,
+                       fill_price: Any, qty: Any, notes: List[str]) -> None:
+    try:
+        lq = [{**(snaps.get(legs[0]) or {}), "symbol": legs[0], "side": "long"},
+              {**(snaps.get(legs[1]) or {}), "symbol": legs[1], "side": "short"}]
+        _fl().log_fill(FILL_LOG, ticket["ticket_id"], lq, spot=spot, event=event, fill_price=_num(fill_price), qty=qty)
+    except Exception as e:
+        notes.append(f"fill_log_warn:{ticket.get('ticket_id')}:{str(e)[:80]}")
+
+
+def manage_vertical_position(pe, events_doc: dict, ticket: dict, entry_order: Optional[dict], by_coid: dict,
+                             or_info: dict, bars_5m: List[dict], now: datetime, force_sim: bool) -> List[str]:
+    """Paper vertical lifecycle after submit: 14:30 cancel of an unfilled entry, fill log + MAE/MFE, exits on the net
+    spread value (stop, target1, underlying invalidation) and the session window (0DTE flat 14:45, all exits 14:49,
+    no resting exit after 14:50, hard flat 14:55), always one reduce-only two-leg mleg close."""
+    notes: List[str] = []
+    tid = ticket["ticket_id"]
+    legs = vertical_legs(ticket)
+    sym = (ticket.get("symbol") or "").upper()
+    if not legs:
+        _log_once(events_doc, "VERTICAL_UNRESOLVED", tid, f"Spread not managed: {tid}", "spread legs unresolved", sym)
+        return [f"vertical_unresolved:{tid}"]
+    done = completed_bars(bars_5m, now)
+    spot = done[-1]["c"] if done else None
+    coid = client_order_id(tid)
+    if ticket.get("status") == "submitted_paper":
+        if (entry_order and _hm(now) >= ENTRY_WINDOW_END and entry_order.get("status") in OPEN_ENTRY_STATES
+                and float(entry_order.get("filled_qty") or 0) == 0 and entry_order.get("id")
+                and entry_order.get("client_order_id") == coid):
+            if force_sim:
+                notes.append(f"sim:ENTRY_CANCELLED:{tid}")
+                return notes
+            try:
+                pe.alpaca_request("DELETE", pe.ALPACA_PAPER_HOST, f"/v2/orders/{entry_order['id']}")
+                append_event(events_doc, "ENTRY_CANCELLED", tid, f"Unfilled spread entry cancelled at 14:30 CT: {tid}",
+                             "No fill by 14:30 CT; this entry order was cancelled (no new risk after 14:30 CT)", "warn", sym)
+                rewrite_blotter_ticket(tid, lambda t: {**t, "status": "cancelled_paper", "alpaca_cancel_reason": "unfilled_at_1430",
+                                                       "alpaca_cancelled_ct": _iso_ct()})
+                notes.append(f"ENTRY_CANCELLED:{tid}")
+            except Exception as e:
+                notes.append(f"cancel_fail:{tid}:{e}")
+        return notes
+    if ticket.get("status") != "filled_paper":
+        return notes
+    qty = int(float((entry_order or {}).get("filled_qty") or ticket.get("quantity") or 0))
+    marks, snaps = _vertical_marks(pe, legs)
+    upd: Dict[str, Any] = {}
+    if not ticket.get("fill_logged") and not force_sim:
+        _log_vertical_fill(ticket, legs, snaps, spot, "entry", ticket.get("alpaca_fill_price"), qty, notes)
+        upd["fill_logged"] = True
+    if marks:
+        try:
+            tr = (_fl().MaeMfeTracker.from_dict(ticket["mae_mfe"]) if ticket.get("mae_mfe")
+                  else _fl().MaeMfeTracker(tid, float(ticket.get("alpaca_fill_price") or ticket.get("entry")), qty,
+                                           entry_ts=ticket.get("alpaca_filled_ct")))
+            tr.update(marks["mid"], ts=now)
+            upd["mae_mfe"] = tr.to_dict()
+        except Exception as e:
+            notes.append(f"mae_mfe_warn:{tid}:{str(e)[:60]}")
+    # exit order already working / done?
+    xcoid = f"horsey-x-{tid}"[:48]
+    xo = by_coid.get(xcoid) or (_order_by_coid(pe, xcoid) if ticket.get("exit_pending_order_id") else None)
+    if xo and xo.get("status") == "filled":
+        px = abs(float(xo.get("filled_avg_price") or 0))
+        if not force_sim:
+            _log_vertical_fill(ticket, legs, snaps, spot, "exit", px, qty, notes)
+            rewrite_blotter_ticket(tid, lambda t: {**t, **upd, "status": "closed_paper", "exit_price": px,
+                                                   "exit_kind": ticket.get("exit_reason") or "EXIT", "closed_ct": _iso_ct()})
+            _gov_close(tid, px, ticket.get("exit_reason") or "EXIT", ticket.get("alpaca_filled_ct"), notes)
+            append_event(events_doc, "VERTICAL_CLOSED", tid, f"Spread closed: {tid}",
+                         f"{ticket.get('exit_reason') or 'exit'} at a net {px:.2f} per spread", "pos", sym)
+        notes.append(f"vertical_closed:{tid}")
+        return notes
+    if xo and xo.get("status") in OPEN_ENTRY_STATES:
+        # a resting exit is replaced from 14:50 (no resting orders in the imbalance window) or after 2 minutes
+        age = None
+        try:
+            age = (now - parse_bar_ts(xo.get("submitted_at") or xo.get("created_at"))).total_seconds()
+        except Exception:
+            pass
+        if not force_sim and (_hm(now) >= (14, 50) or (age is not None and age > 120)):
+            try:
+                pe.alpaca_request("DELETE", pe.ALPACA_PAPER_HOST, f"/v2/orders/{xo['id']}")
+                notes.append(f"vertical_exit_replaced:{tid}")
+            except Exception as e:
+                notes.append(f"cancel_fail:{tid}:{e}")
+        if upd and not force_sim:
+            rewrite_blotter_ticket(tid, lambda t: {**t, **upd})
+        return notes
+    eg = _eg()
+    exp = eg.ticket_expiry(ticket)
+    tg = eg.time_gate(now, bool(exp and exp == now.date()))
+    reason = None
+    rules = parse_ticket_rules(ticket)
+    if tg["must_flatten"]:
+        reason = ("EOD_FLAT", "Session window: " + tg["reason"])
+    elif marks and ticket.get("stop") is not None and marks["mid"] <= float(ticket["stop"]):
+        reason = ("STOP", f"Spread value {marks['mid']:.2f} at or below the {float(ticket['stop']):.2f} stop")
+    elif marks and ticket.get("target1") is not None and marks["mid"] >= float(ticket["target1"]):
+        reason = ("TARGET", f"Spread value {marks['mid']:.2f} reached the {float(ticket['target1']):.2f} target")
+    else:
+        try:
+            inv, why, _lvl = in_trade_invalidation(rules, or_info, bars_5m)
+        except Exception:
+            inv, why = False, ""
+        if inv:
+            reason = ("INVALIDATED", f"Setup invalidated: {why}")
+    if not reason:
+        if upd and not force_sim:
+            rewrite_blotter_ticket(tid, lambda t: {**t, **upd})
+        return notes
+    kind, why = reason
+    credit = None if (_hm(now) >= (14, 50) or not marks or marks["bid"] <= 0) else marks["bid"]
+    if force_sim:
+        append_event(events_doc, "VERTICAL_EXIT_SIM", tid, f"[SIM] Spread would close: {tid}", why, "warn", sym)
+        return notes + [f"sim:vertical_exit:{tid}"]
+
+    def _log(ev, **kw):
+        parts = ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in kw.items() if k != "flag" and v not in (None, ""))
+        _log_once(events_doc, ev, tid, _GUARD_HEADLINES.get(ev, ev.replace("_", " ").capitalize()) + f": {tid}", parts or "-", sym,
+                  severity="warn")
+    g = _vx().guarded_close_vertical(_paper_request(pe), {"legs": [{"occ": legs[0], "side": "long"}, {"occ": legs[1], "side": "short"}],
+                                                          "qty": qty, "exit_client_order_id": xcoid},
+                                     limit_price=credit, log=_log, ro=_ro())
+    if g.get("action") == "sent":
+        oid = (g.get("response") or {}).get("id") if isinstance(g.get("response"), dict) else None
+        rewrite_blotter_ticket(tid, lambda t: {**t, **upd, "exit_pending_order_id": oid, "exit_reason": kind, "exit_sent_ct": _iso_ct()})
+        append_event(events_doc, "VERTICAL_EXIT_SENT", tid, f"Spread exit sent: {tid}",
+                     why + (f"; limit net credit {credit:.2f}" if credit else "; marketable"), "warn", sym)
+        notes.append(f"vertical_exit:{kind}:{tid}")
+    elif g.get("code") == "NOT_OPEN":
+        rewrite_blotter_ticket(tid, lambda t: {**t, **upd, "status": "closed_paper", "exit_kind": "CLOSED_ELSEWHERE", "closed_ct": _iso_ct()})
+        append_event(events_doc, "VERTICAL_CLOSED", tid, f"Spread already flat at the broker: {tid}", why, "warn", sym)
+        notes.append(f"vertical_flat:{tid}")
+    else:
+        if upd:
+            rewrite_blotter_ticket(tid, lambda t: {**t, **upd})
+        notes.append(f"vertical_exit_held:{g.get('code')}:{tid}")
+    return notes
+
+
 def resolve_occ(pe, ticket: dict) -> Tuple[str, float, float]:
     """Return (occ_symbol, strike, limit_price) from EXPLICIT ticket fields (fail closed).
 
@@ -1737,6 +2134,10 @@ def option_ticket_problem(pe, ticket: dict) -> Optional[str]:
     """None if an option ticket can be routed; otherwise why it must stay pending."""
     if _is_stock(ticket):
         return None
+    if is_vertical_ticket(ticket):
+        vp = vertical_ticket_problem(ticket)
+        if vp:
+            return vp
     try:
         spec, err = pe.option_contract_spec(ticket)
     except Exception as e:  # pragma: no cover
@@ -1817,6 +2218,17 @@ def submit_ticket(pe, ticket: dict, reason: str, or_info: dict, events_doc: dict
         strike = None
         limit = float(ticket.get("entry"))
         side_word = "BUY" if (ticket.get("direction") or "long") == "long" else "SELL SHORT"
+    elif is_vertical_ticket(ticket):
+        legs = vertical_legs(ticket)
+        vs = ticket.get("vertical_spec") or {}
+        vlegs = tuple(l.get("occ") for l in (vs.get("legs") or []))
+        if not legs or vlegs != legs:
+            why = "spread legs at submit do not match the ticket as written; nothing sent"
+            append_event(events_doc, _ti().EV_SWAP_REFUSED, tid, f"Entry refused, spread does not match the ticket: {tid}", why,
+                         severity="neg", symbol=ticket.get("symbol") or "")
+            return {"mode": "blocked", "submitted": False, "reason": why, "occ": ""}
+        occ, strike, limit = legs[0], None, float(ticket.get("entry"))
+        side_word = "BUY SPREAD"
     else:
         occ, strike, limit = resolve_occ(pe, ticket)
         side_word = "BUY"
@@ -1848,8 +2260,10 @@ def submit_ticket(pe, ticket: dict, reason: str, or_info: dict, events_doc: dict
         )
         return {"mode": "force_sim", "submitted": False, "occ": occ, "limit": limit}
 
-    # Use existing stage path
-    if _is_stock(ticket):
+    # Use existing stage path (verticals: one mleg order on the paper host)
+    if is_vertical_ticket(ticket):
+        result = submit_vertical_paper(pe, ticket)
+    elif _is_stock(ticket):
         result = pe.alpaca_stage_ticket(tid, dry_run=False, submit_paper=True)
     else:
         result = pe.alpaca_stage_ticket(tid, dry_run=False, submit_paper=True, occ_symbol=occ)
@@ -1925,6 +2339,13 @@ def arm_time_gates(pe, ticket: dict, rules: dict, meta: dict, bars_5m: List[dict
     Staged values are kept on the ticket as staged_* and every re-arm recomputes from them."""
     cfg = cfg or engine_config()
     tid = ticket.get("ticket_id")
+    _pv = bool(cfg.get("paper_vertical_default", True)) and _pm().is_paper_context(getattr(pe, "ALPACA_PAPER_HOST", None), ticket)
+    _pg = paper_entry_gates(ticket, now) if _pv else {"action": "ok"}
+    if _pg["action"] != "ok":
+        return {"action": _pg["action"], "ticket": ticket, "why": _pg["why"], "plain": _pg.get("plain"),
+                "kind": "ENTRY_SKIPPED" if _pg["action"] == "skip" else None}
+    if not _pv and is_vertical_ticket(ticket):
+        return {"action": "hold", "ticket": ticket, "why": "Debit spreads trade on paper only with the paper vertical path on; entry held"}
     done = completed_bars(bars_5m, now)
     spot = done[-1]["c"] if done else None
     wc = wall_check(spot, now, latest_doc, cfg)
@@ -1951,6 +2372,8 @@ def arm_time_gates(pe, ticket: dict, rules: dict, meta: dict, bars_5m: List[dict
         return {"action": "hold", "ticket": ticket, "gex45": g45_info, "why": f"R23 {vwhy}; entry held (fail closed)"}
     if vf < 1.0:
         factors.append(vf); reasons.append(vwhy)
+    if _pg.get("size_factor") is not None and _pg["size_factor"] < 1.0:
+        factors.append(_pg["size_factor"]); reasons.append(_pg.get("size_reason") or "month-end half size")
     # R21 is relative to the 0.25% base: factors the card already applied when staging
     # (ticket.size_factors_applied) are counted once, never multiplied in again.
     pre, card_c3 = staged_size_factors(ticket)
@@ -1979,6 +2402,13 @@ def arm_time_gates(pe, ticket: dict, rules: dict, meta: dict, bars_5m: List[dict
         c4ok, c4why = c4_check(t, rules, spot, now)
         if not c4ok:
             return {"action": "hold", "ticket": ticket, "gex45": g45_info, "why": c4why}
+    if not _is_stock(t) and is_vertical_ticket(t):
+        rp, rwhy, rplain = reprice_vertical_ticket(pe, t, rules, spot, now, cfg)
+        if rp is None:
+            return {"action": "void", "ticket": ticket, "plain": rplain, "why": f"Spread reprice: {rwhy}; ticket voided (no chase)"}
+        t.update(rp)
+        t["oco_bracket"] = {**(t.get("oco_bracket") or {}), "stop_order": t["stop"], "take_profit_1": t.get("target1")}
+    elif not _is_stock(t):
         occ, _, _ = resolve_occ(pe, t)
         quote, qwhy = option_live_quote(pe, occ)
         if quote is None:  # one retry inside the tick before voiding
@@ -2016,6 +2446,19 @@ def arm_time_gates(pe, ticket: dict, rules: dict, meta: dict, bars_5m: List[dict
         worst_case_cap_applied = c["cap_applied"]
         if c["cap_applied"]:
             q = c["qty"]
+    if paper_ctx and is_vertical_ticket(t) and q >= 1:
+        # debit vertical worst case = net debit x qty x 100 <= $550, and <= $825 with a same-direction SPY+IWM pair
+        vmax = _vx().size_vertical(t.get("entry"))
+        if q > vmax:
+            q, worst_case_cap_applied = vmax, True
+        others = [_gate_view(x) for x in _paper_open_tickets(tid) if not _is_stock(x)]
+        while q >= 1 and not _vx().pair_cap_ok(others + [{**_gate_view(t), "worst_case": _vx().worst_case(t.get("entry"), q)}]):
+            q -= 1
+            worst_case_cap_applied = True
+        if q < 1:
+            return {"action": "skip", "ticket": ticket, "kind": "ENTRY_SKIPPED",
+                    "plain": "Skipped: spread worst case above the cap",
+                    "why": "One spread's worst case would break the $550 ticket cap or the $825 same-direction pair cap; ticket skipped"}
     if q < 1 and worst_case_cap_applied:
         return {"action": "skip", "ticket": ticket, "kind": "ENTRY_SKIPPED",
                 "why": f"One contract's premium ${float(t.get('entry') or 0) * 100:,.0f} is above the $550 per-ticket worst-case cap; ticket skipped"}
@@ -2238,6 +2681,10 @@ def manage_open_positions(pe, events_doc: dict, or_info: dict, bars_5m: List[dic
                                                    "alpaca_partial_fill_qty": entry_order.get("filled_qty")})
             ticket = {**ticket, "alpaca_filled_ct": first_ct, "alpaca_partial_fill_qty": entry_order.get("filled_qty")}
             notes.append(f"partial_fill:{tid}")
+
+        if is_vertical_ticket(ticket) and ticket.get("status") in ACTIVE_STATUSES:
+            notes.extend(manage_vertical_position(pe, events_doc, ticket, entry_order, by_coid, or_info, bars_5m, now, force_sim))
+            continue
 
         # R10 (Dec 2026): a zero-gamma cross that cancels a continuation leg also pulls its working entry.
         _r10 = r10_pull_working_entry(pe, events_doc, ticket, entry_order, bars_5m, or_info, now, force_sim, notes)
@@ -3082,9 +3529,9 @@ def alpaca_rth_tick(pe, force_sim: bool = False, push_if_changed: bool = False,
                     append_event(events_doc, "ENTRY_SKIPPED", tid, f"[SIM] Entry would be skipped: {tid}", g["why"], "warn", sym)
                 else:
                     rewrite_blotter_ticket(tid, lambda t, _w=g["why"]: {**t, "status": "skipped_paper", "skip_reason": _w,
-                                                                     "skip_reason_plain": "Skipped: reduced size rounds to zero contracts",
+                                                                     "skip_reason_plain": g.get("plain") or "Skipped: reduced size rounds to zero contracts",
                                                                      "skipped_ct": _iso_ct()})
-                    append_event(events_doc, "ENTRY_SKIPPED", tid, f"Entry skipped (size rounds to zero): {tid}", g["why"], "warn", sym)
+                    append_event(events_doc, "ENTRY_SKIPPED", tid, (f"Entry skipped: {tid}" if g.get("plain") else f"Entry skipped (size rounds to zero): {tid}"), g["why"], "warn", sym)
                 changed = True
                 result["actions"].append(f"skipped:{tid}:{g['why']}")
                 continue
@@ -3114,7 +3561,7 @@ def alpaca_rth_tick(pe, force_sim: bool = False, push_if_changed: bool = False,
                 rewrite_blotter_ticket(tid, lambda t, _n=_new: {**t, **{k: _n[k] for k in _n if k.startswith("staged_") or k in (
                     "entry", "stop", "target1", "target2", "quantity", "actual_dollar_risk", "oco_bracket",
                     "arm_reprice", "size_factor", "size_factor_vs_base", "size_reasons", "gex45_check",
-                    "active_rule_factors", "factor_sized_qty", "paper_floor_applied")}})
+                    "active_rule_factors", "factor_sized_qty", "paper_floor_applied", "vertical_spec")}})
             if (not force_sim and _tag(ticket, "leg_type") == "continuation" and not ticket.get("r10_trigger_bar_ct")
                     and meta.get("trigger_bar_ct")):
                 # R10: remember the bar that fired the entry, so a later zero-gamma cross can pull the working order

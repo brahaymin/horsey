@@ -495,9 +495,9 @@ def plan_close(position: dict, limit_price: Any = None) -> Result:
         {"symbol": lo["occ"], "ratio_qty": "1", "side": "sell", "position_intent": "sell_to_close"},
         {"symbol": sh["occ"], "ratio_qty": "1", "side": "buy", "position_intent": "buy_to_close"},
     ]
-    c = _coid(position, "close")
+    c = position.get("exit_client_order_id") or _coid(position, "close")
     if c:
-        body["client_order_id"] = c
+        body["client_order_id"] = str(c)[:48]
     reduced = n < intended - EPS
     return Result(True, "CLOSE_REDUCED" if reduced else "CLOSE",
                   "Close size reduced to the live broker position." if reduced else "Close both legs together.",
