@@ -9,12 +9,16 @@
 2) Paper universe: SPY and IWM, 0DTE-5DTE. IWM is listed, but the engine's bars, relative-volume and wall
    feeds are SPY-only, so IWM is held (fail closed) until an IWM feed exists (FEED_READY).
 3) Trade tags and the weekly paper scorecard builder.
+4) Sit-out score (Dec 15 2026, CIO request, display and record-keeping ONLY): each day's realized paper P&L against
+   the $0 you get by staying flat, a running "trades vs sitting out" total, and the A-grade / quota tag (entry_grade).
+   Nothing here feeds any entry, exit, risk or sizing decision.
 """
 import json
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 PAPER_HOST_MARK = "paper-api.alpaca.markets"
 LIVE_MARKERS = ("live", "real", "robinhood", "margin")
@@ -291,7 +295,48 @@ def is_tagged(row: dict) -> bool:
         and isinstance(row.get("active_rule_factors"), list)
 
 
+# ------------------------------------------------------------------ A-grade vs quota tag (record-keeping only)
+# RULE (deterministic; uses only what the daily runner already computes at the moment of the fill):
+#   A-grade trigger   = the composite at entry points the SAME way as the trade, |composite| >= 0.89, AND the trend is
+#                       confirmed. This is exactly the bar the runner already sets for a single-leg trend trade and for
+#                       its own strategy modules (scripts/_composite.py LEAN_CUT, scripts/_entry_gates.py
+#                       TREND_GRADE_COMPOSITE), so the tag adds no new threshold.
+#   Quota trade       = anything else that filled (composite weaker than 0.89, pointing the other way, or trend not
+#                       confirmed). It still passed every entry gate; it simply was not an A-grade setup, so on a day
+#                       that ends inside the 2-4 trade target it is read as "taken to meet the quota".
+#   Not graded        = no composite was recorded (older records, or a fill with no composite). Never guessed.
+# gate_margin = (composite in the trade's direction) - 0.89: positive = cleared the A-grade bar by that much, negative =
+# short of it. These numbers are logged with the fill; the tag never changes whether a trade is allowed.
+A_GRADE_COMPOSITE = 0.89          # mirrors _composite.LEAN_CUT / _entry_gates.TREND_GRADE_COMPOSITE (a test asserts they match)
+DAILY_TARGET_MIN, DAILY_TARGET_MAX = 2, 4     # CEO's paper target: 2-4 trades a day
+TAG_A, TAG_QUOTA, TAG_NONE = "a_grade", "quota", "ungraded"
+TAG_LABELS = {TAG_A: "A-grade trigger", TAG_QUOTA: "Taken to meet the quota", TAG_NONE: "Not graded (older record)"}
+
+
+def entry_grade(composite: Any, direction: Any, trend_confirmed: Any) -> Dict[str, Any]:
+    c = _num(composite)
+    d = str(direction or "").lower()
+    if c is None or d not in ("long", "short"):
+        return {"entry_tag": TAG_NONE, "entry_composite": None, "entry_trend_confirmed": None, "entry_gate_margin": None}
+    aligned = c if d == "long" else -c
+    margin = round(aligned - A_GRADE_COMPOSITE, 4)
+    trend = trend_confirmed is True
+    a = margin >= -1e-12 and trend
+    return {"entry_tag": TAG_A if a else TAG_QUOTA, "entry_composite": round(c, 4),
+            "entry_trend_confirmed": trend, "entry_gate_margin": margin}
+
+
+def row_tag(row: dict) -> str:
+    """The tag recorded on a trade row; rows without one (older records) are Not graded."""
+    t = row.get("entry_tag")
+    return t if t in (TAG_A, TAG_QUOTA) else TAG_NONE
+
+
 # ------------------------------------------------------------------ scorecard
+CT = ZoneInfo("America/Chicago")
+CLOSED_OUTCOMES = ("win", "loss", "scratch", "flat")     # the daily runner writes "flat" for an exactly-zero trade
+
+
 def _ct_dt(s):
     if not s:
         return None
@@ -329,8 +374,55 @@ def _group(rows: List[dict], keyfn) -> List[Dict[str, Any]]:
     return out
 
 
+def _bucket(rows: List[dict]) -> Dict[str, Any]:
+    pn = [float(r["realized_pnl_dollars"]) for r in rows]
+    return {"trades": len(rows), "wins": sum(1 for x in pn if x > 0), "pnl": round(sum(pn), 2)}
+
+
+def build_sitout(closed: List[dict]) -> Dict[str, Any]:
+    """Sit-out score over closed paper trades. 'Sitting out' = stay flat all day = $0, so the comparison is just each
+    day's realized P&L (by the day the trade closed, Chicago time) against $0. Rows with no recorded P&L are not scored
+    (counted in 'unpriced'). Days with no closed trade are not listed (the strategy and flat both made $0 there)."""
+    priced, unpriced = [], 0
+    for r in closed:
+        if _num(r.get("realized_pnl_dollars")) is None:
+            unpriced += 1
+            continue
+        d = _ct_dt(r.get("closed_ct")) or _ct_dt(r.get("opened_ct"))
+        if d is None:
+            unpriced += 1
+            continue
+        priced.append((d.astimezone(CT).date().isoformat(), r))
+    by_day: Dict[str, List[dict]] = {}
+    for day, r in priced:
+        by_day.setdefault(day, []).append(r)
+    days, running = [], 0.0
+    for day in sorted(by_day):
+        rs = by_day[day]
+        b = _bucket(rs)
+        running = round(running + b["pnl"], 2)
+        n = b["trades"]
+        tags = {t: _bucket([r for r in rs if row_tag(r) == t]) for t in (TAG_A, TAG_QUOTA, TAG_NONE)}
+        days.append({"date": day, "trades": n, "wins": b["wins"], "pnl": b["pnl"], "flat": 0.0, "vs_flat": b["pnl"],
+                     "result": "ahead" if b["pnl"] > 0 else ("behind" if b["pnl"] < 0 else "even"),
+                     "running": running, "running_flat": 0.0,
+                     "target": "under" if n < DAILY_TARGET_MIN else ("over" if n > DAILY_TARGET_MAX else "in"),
+                     "a_grade": tags[TAG_A]["trades"], "quota": tags[TAG_QUOTA]["trades"], "ungraded": tags[TAG_NONE]["trades"]})
+    allr = [r for _, r in priced]
+    t = _bucket(allr)
+    return {"days": days, "unpriced": unpriced,
+            "totals": {"days": len(days), "trades": t["trades"], "wins": t["wins"], "pnl": t["pnl"], "flat": 0.0, "vs_flat": t["pnl"],
+                       "days_ahead": sum(1 for d in days if d["result"] == "ahead"),
+                       "days_behind": sum(1 for d in days if d["result"] == "behind"),
+                       "days_even": sum(1 for d in days if d["result"] == "even"),
+                       "days_on_target": sum(1 for d in days if d["target"] == "in"),
+                       "target_min": DAILY_TARGET_MIN, "target_max": DAILY_TARGET_MAX},
+            "by_tag": [{"tag": k, "label": TAG_LABELS[k], **_bucket([r for r in allr if row_tag(r) == k])}
+                       for k in (TAG_A, TAG_QUOTA, TAG_NONE)]}
+
+
 def _period(rows: List[dict]) -> Dict[str, Any]:
-    closed = [r for r in rows if r.get("outcome") in ("win", "loss", "scratch")]
+    closed = [r for r in rows if r.get("outcome") in CLOSED_OUTCOMES]
     open_ = len(rows) - len(closed)
     tagged = [r for r in closed if is_tagged(r)]
 
@@ -374,6 +466,7 @@ def _period(rows: List[dict]) -> Dict[str, Any]:
         "by_setup": _group(closed, setup),
         "by_regime": _group(closed, regime),
         "by_specialist": _group(closed, spec),
+        "sitout": build_sitout(closed),
         "factor_compare": {"floor_trades": len(floor_rows), "tagged_trades": len(tagged),
                            "actual_r": act, "factor_sized_r": fac, "verdict": verdict},
     }

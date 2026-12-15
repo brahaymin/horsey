@@ -476,6 +476,113 @@ class OpsErrorRowsExcluded(unittest.TestCase):
                 path.write_text(saved, encoding="utf-8")
             gov.rebuild_weekly_summary()
 
+class SitOutScoreAndTag(unittest.TestCase):
+    """Sit-out score (display and record-keeping only): each day's realized P&L vs $0 for staying flat, a running total,
+    and the A-grade / quota tag. The tag rule is documented at pm.entry_grade."""
+    NOW = datetime(2030, 11, 8, 15, 0, tzinfo=T.CT)       # a Friday
+
+    def trade(self, day, pnl, tag=None, hh=10):
+        r = {"outcome": "win" if pnl > 0 else "loss" if pnl < 0 else "flat", "realized_pnl_dollars": pnl,
+             "closed_ct": f"{day}T{hh:02d}:00:00-0600", "setup_type": "S", "regime_tags": ["x"], "specialist": "D",
+             "active_rule_factors": [], "realized_r": 0.1 if pnl > 0 else -0.1}
+        if tag:
+            r["entry_tag"] = tag
+        return r
+
+    # ---- the tag rule
+    def test_constants_mirror_the_runner_gates(self):
+        import _composite as C, _entry_gates as G
+        self.assertEqual(pm.A_GRADE_COMPOSITE, C.LEAN_CUT)
+        self.assertEqual(pm.A_GRADE_COMPOSITE, G.TREND_GRADE_COMPOSITE)
+        self.assertEqual((pm.DAILY_TARGET_MIN, pm.DAILY_TARGET_MAX), (2, 4))
+
+    def test_a_grade_needs_aligned_composite_at_or_above_cut_and_trend(self):
+        g = pm.entry_grade(0.95, "long", True)
+        self.assertEqual((g["entry_tag"], g["entry_gate_margin"], g["entry_composite"], g["entry_trend_confirmed"]), ("a_grade", 0.06, 0.95, True))
+        self.assertEqual(pm.entry_grade(0.89, "long", True)["entry_tag"], "a_grade")           # exactly at the cut counts
+        self.assertEqual(pm.entry_grade(-1.2, "short", True)["entry_tag"], "a_grade")           # short: negative composite is aligned
+        self.assertEqual(pm.entry_grade(-1.2, "short", True)["entry_gate_margin"], 0.31)
+
+    def test_quota_when_weak_opposed_or_trend_unconfirmed(self):
+        q = pm.entry_grade(0.5, "long", True)
+        self.assertEqual((q["entry_tag"], q["entry_gate_margin"]), ("quota", -0.39))
+        self.assertEqual(pm.entry_grade(0.8899, "long", True)["entry_tag"], "quota")
+        self.assertEqual(pm.entry_grade(1.4, "long", False)["entry_tag"], "quota")              # strong but trend not confirmed
+        self.assertEqual(pm.entry_grade(1.4, "long", None)["entry_tag"], "quota")
+        o = pm.entry_grade(1.4, "short", True)                                                  # strong but pointing the other way
+        self.assertEqual((o["entry_tag"], o["entry_gate_margin"]), ("quota", -2.29))
+
+    def test_not_graded_when_nothing_was_recorded(self):
+        for c, d in ((None, "long"), ("x", "long"), (float("nan"), "long"), (0.9, None), (0.9, "sideways")):
+            self.assertEqual(pm.entry_grade(c, d, True)["entry_tag"], "ungraded", (c, d))
+        self.assertEqual(pm.row_tag({}), "ungraded"); self.assertEqual(pm.row_tag({"entry_tag": "bogus"}), "ungraded")
+        self.assertEqual(pm.row_tag({"entry_tag": "quota"}), "quota")
+
+    def test_tagging_is_deterministic(self):
+        self.assertEqual(pm.entry_grade(0.93, "long", True), pm.entry_grade(0.93, "long", True))
+
+    # ---- the sit-out math
+    def test_empty_has_no_days(self):
+        s = pm.build_scorecard([], self.NOW)["week"]["sitout"]
+        self.assertEqual((s["days"], s["totals"]["trades"], s["totals"]["pnl"], s["totals"]["vs_flat"]), ([], 0, 0, 0))
+
+    def test_day_vs_flat_and_running_total(self):
+        rows = [self.trade("2030-11-04", -262.0), self.trade("2030-11-05", 100.0, "a_grade"),
+                self.trade("2030-11-05", -30.0, "quota", hh=11), self.trade("2030-11-06", 0.0, "quota"),
+                self.trade("2030-11-07", 50.0, "a_grade")]
+        so = pm.build_scorecard(rows, self.NOW)["week"]["sitout"]
+        d = {x["date"]: x for x in so["days"]}
+        self.assertEqual([x["date"] for x in so["days"]], ["2030-11-04", "2030-11-05", "2030-11-06", "2030-11-07"])
+        self.assertEqual((d["2030-11-04"]["pnl"], d["2030-11-04"]["flat"], d["2030-11-04"]["vs_flat"], d["2030-11-04"]["result"]), (-262.0, 0.0, -262.0, "behind"))
+        self.assertEqual((d["2030-11-05"]["pnl"], d["2030-11-05"]["result"], d["2030-11-05"]["trades"]), (70.0, "ahead", 2))
+        self.assertEqual(d["2030-11-06"]["result"], "even")          # a zero-P&L ("flat") trade counts as a closed trade
+        self.assertEqual([x["running"] for x in so["days"]], [-262.0, -192.0, -192.0, -142.0])
+        self.assertTrue(all(x["running_flat"] == 0.0 for x in so["days"]))
+        t = so["totals"]
+        self.assertEqual((t["days"], t["trades"], t["pnl"], t["vs_flat"], t["days_ahead"], t["days_behind"], t["days_even"]), (4, 5, -142.0, -142.0, 2, 1, 1))
+        self.assertEqual(so["days"][-1]["running"], t["pnl"])
+
+    def test_target_band_counts_two_to_four_a_day(self):
+        rows = [self.trade("2030-11-04", 1.0)] + [self.trade("2030-11-05", 1.0, hh=h) for h in (9, 10)] \
+            + [self.trade("2030-11-06", 1.0, hh=h) for h in (9, 10, 11, 12)] + [self.trade("2030-11-07", 1.0, hh=h) for h in range(8, 13)]
+        so = pm.build_scorecard(rows, self.NOW)["week"]["sitout"]
+        self.assertEqual([x["target"] for x in so["days"]], ["under", "in", "in", "over"])
+        self.assertEqual(so["totals"]["days_on_target"], 2)
+
+    def test_tag_split_and_ungraded_older_records(self):
+        rows = [self.trade("2030-11-05", 100.0, "a_grade"), self.trade("2030-11-05", -40.0, "quota"),
+                self.trade("2030-11-05", -10.0, "quota"), self.trade("2030-11-05", -5.0)]
+        so = pm.build_scorecard(rows, self.NOW)["week"]["sitout"]
+        bt = {b["tag"]: b for b in so["by_tag"]}
+        self.assertEqual((bt["a_grade"]["trades"], bt["a_grade"]["pnl"], bt["a_grade"]["wins"]), (1, 100.0, 1))
+        self.assertEqual((bt["quota"]["trades"], bt["quota"]["pnl"]), (2, -50.0))
+        self.assertEqual((bt["ungraded"]["trades"], bt["ungraded"]["pnl"]), (1, -5.0))
+        self.assertEqual(sum(b["pnl"] for b in so["by_tag"]), so["totals"]["pnl"])
+        day = so["days"][0]
+        self.assertEqual((day["a_grade"], day["quota"], day["ungraded"]), (1, 2, 1))
+        self.assertEqual({b["label"] for b in so["by_tag"]}, {"A-grade trigger", "Taken to meet the quota", "Not graded (older record)"})
+
+    def test_day_is_the_chicago_close_date_and_unpriced_rows_are_not_scored(self):
+        late = self.trade("2030-11-05", 10.0); late["closed_ct"] = "2030-11-05T23:30:00-0600"
+        utc = self.trade("2030-11-05", 10.0); utc["closed_ct"] = "2030-11-06T04:30:00+00:00"       # 22:30 Nov 5 in Chicago
+        nop = self.trade("2030-11-05", 0.0); nop.pop("realized_pnl_dollars")
+        so = pm.build_scorecard([late, utc, nop], self.NOW)["week"]["sitout"]
+        self.assertEqual([x["date"] for x in so["days"]], ["2030-11-05"]); self.assertEqual(so["unpriced"], 1)
+        self.assertEqual(so["days"][0]["trades"], 2)
+
+    def test_open_trades_and_ops_errors_are_left_out(self):
+        op = {"outcome": "open", "realized_pnl_dollars": 99.0, "closed_ct": "2030-11-05T10:00:00-0600"}
+        ops = dict(self.trade("2030-11-05", -14.0), ops_error=True)
+        so = pm.build_scorecard([op, ops, self.trade("2030-11-05", 5.0)], self.NOW)["week"]["sitout"]
+        self.assertEqual((so["totals"]["trades"], so["totals"]["pnl"]), (1, 5.0))
+
+    def test_week_and_all_time_split(self):
+        now = datetime(2030, 11, 12, 16, 0, tzinfo=T.CT)                                         # Tuesday of the next week
+        rows = [self.trade("2030-11-05", -262.0), self.trade("2030-11-11", 30.0, "a_grade")]
+        sc = pm.build_scorecard(rows, now)
+        self.assertEqual((sc["week"]["sitout"]["totals"]["pnl"], sc["all"]["sitout"]["totals"]["pnl"]), (30.0, -232.0))
+        self.assertEqual(sc["all"]["sitout"]["totals"]["days_behind"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

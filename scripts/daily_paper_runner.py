@@ -10,7 +10,8 @@ What it does every loop (about every 20 s live):
   2. Broker reconciliation (positions per leg vs runner state), read-only.
   3. New completed 5-minute bars per symbol (SPY and IWM each on their OWN data; never IWM on SPY data).
   4. Re-scoring at the CT checkpoints 09:00 10:30 12:00 13:00 14:00 14:30, and in between on an event: SqueezeMetrics
-     gamma-sign flip, VIX/VIX3M crossing 1.0, a composite crossing +/-0.89, or a wall / expected-move boundary touched.
+     gamma-sign flip, VIX/VIX3M crossing 1.0, a composite crossing +/-0.89, or the expected-move boundary touched
+     (walls are log-only: a wall touch is never an event, filter or reason to act).
      Each scoring writes snapshot_<HHMM>.json + candidates_<HHMM>.json and arms only candidates that pass every gate.
   5. Exits (stop policy v2 on the spread's net value; both legs closed together, reduce-only): catastrophe -60% of debit,
      breakeven after +50%, 75-minute no-progress stop, 5m-close structure stop, target; 0DTE flat by 14:45, all exits
@@ -30,6 +31,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 import time
 import urllib.request
@@ -69,6 +71,7 @@ LONE_SHORT_PAD = 0.10
 CATA_RATIO = 0.40                # stop policy v2: exit when net value <= 40% of the entry debit (-60%), judged on mid
 TRAIL_TRIGGER = 1.50             # once value >= +50%, the stop moves to breakeven
 NO_PROGRESS_MIN = 75
+QUOTE_MAX_AGE_SEC = 60                # option quotes must be at most this old at arming (fail closed; CIO Dec 15)
 AFTERNOON = (13, 0)              # after 13:00 the target is the nearer of the level and +50%
 LOOP_SEC = 20
 
@@ -270,6 +273,32 @@ class FL:
                            "ts_ct": (kw.get("now") or datetime.now(CT)).isoformat(timespec="seconds")})
 
 
+def quote_epoch(v: Any) -> Optional[float]:
+    """A quote's timestamp as epoch seconds: an RFC 3339 string (nanosecond fractions allowed) or a number. None if unreadable."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    try:
+        s = re.sub(r"(\.\d{6})\d+", r"\1", str(v).strip().replace("Z", "+00:00"))
+        d = datetime.fromisoformat(s)
+        return (d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d).timestamp()
+    except Exception:
+        return None
+
+
+def quote_age_refusal(occ: str, q: Optional[dict], now: datetime, max_age: float = QUOTE_MAX_AGE_SEC) -> Optional[str]:
+    """FAIL CLOSED on option-quote age: a quote with no readable timestamp, or one more than max_age seconds away from now,
+    blocks arming. Returns a plain reason, or None when the quote is fresh."""
+    ts = quote_epoch((q or {}).get("ts"))
+    if ts is None:
+        return "an option quote has no timestamp, so its age cannot be checked"
+    age = now.timestamp() - ts
+    if abs(age) > max_age:
+        return f"an option quote is {int(abs(age))} seconds {'old' if age > 0 else 'ahead of the clock'} (limit {int(max_age)} seconds)"
+    return None
+
+
 def next_td(d: date, n: int = 1) -> date:
     """n NYSE trading days after d (holidays from scripts/_verticals.py when present)."""
     out = d
@@ -455,6 +484,7 @@ class LiveData:
                 continue
             g = v.get("greeks") or {}
             out[o] = {"bid": bp, "ask": ap_, "mid": round((bp + ap_) / 2, 4), "iv": v.get("impliedVolatility"),
+                      "ts": quote_epoch(q.get("t")),
                       "delta": g.get("delta"), "gamma": g.get("gamma"), "theta": g.get("theta"), "vega": g.get("vega"),
                       "source": "indicative quote"}
         return out
@@ -949,6 +979,13 @@ class DailyPaperRunner:
             oq = (self.data.quotes([other], now) or {}).get(other)
         except Exception:
             oq = None
+        # Quote age fails closed (CIO tightening, Dec 15): every quote used to arm (each leg, and the straddle's other side)
+        # must be at most QUOTE_MAX_AGE_SEC old. Block arming and log it; nothing else about the gates changes.
+        for _o, _qq in [(l["occ"], q.get(l["occ"])) for l in plan["legs"]] + ([(other, oq)] if oq else []):
+            _why = quote_age_refusal(_o, _qq, now)
+            if _why:
+                self.log("ARMING_BLOCKED_STALE_QUOTE", cid=cand.get("cid"), occ=_o, reason=_why, limit_sec=QUOTE_MAX_AGE_SEC)
+                return [_why + "; not armed"]
         em = RI.straddle_em((q.get(lo["occ"]) or {}).get("mid"), (oq or {}).get("mid"))
         be = (kl + net - spot) if call else (spot - (kl - net))
         g = G.expected_move_gate(max(be, 0.0), em, trend)
@@ -1292,6 +1329,13 @@ class DailyPaperRunner:
         _epx = evidence["bar"].get("c")
         _eem = (_ectx.get("em") or {}).get("em")
         _tp, _tps = self.take_profit_level(cand["direction"], float(_epx) if _epx is not None else None, _eem, cand.get("target"))
+        # Record-keeping only (sit-out score): grade this fill from the composite the runner already holds. The rule is
+        # documented at PM.entry_grade; it never gates, sizes or exits anything.
+        _ecomp = _ectx.get("comp") or {}
+        _grade = PM.entry_grade(_ecomp.get("composite") if _ecomp.get("composite") is not None else cand.get("composite"),
+                                cand["direction"],
+                                _ecomp.get("trend_confirmed") if _ecomp.get("composite") is not None else cand.get("trend_confirmed"))
+        _grade["entry_number"] = self.st["entries"]          # which entry of the day this was
         pos = {"cid": cid, "strategy": cand["strategy"], "label": cand.get("label"), "symbol": cand["symbol"],
                "entry_px": _epx, "em_entry": _eem, "tp_underlying": _tp, "tp_source": _tps,
                "wall_tags_entry": self.wall_tags(cand["symbol"], float(_epx) if _epx is not None else None, _eem),
@@ -1303,11 +1347,12 @@ class DailyPaperRunner:
                "evidence_bar": {k: evidence["bar"].get(k) for k in ("t", "o", "h", "l", "c")},
                "trigger": cand.get("trigger"), "source": cand["source"], "armed_ct": cand.get("armed_ct"),
                "armed_by": cand.get("armed_by"), "exit_attempts": 0,
-               "entry_leg_mids": {l["occ"]: (q.get(l["occ"]) or {}).get("mid") for l in plan["legs"]}}
+               "entry_leg_mids": {l["occ"]: (q.get(l["occ"]) or {}).get("mid") for l in plan["legs"]}, **_grade}
         self.st["positions"].append(pos)
         self._log_fill("entry", pos, q, fill_px, fq, now)
         self.log("ENTRY_FILLED", cid=cid, symbol=cand["symbol"], plan=plan_label(plan), qty=fq, net=fill_px,
-                 worst_case=pos["worst_case"], bar_close=evidence["bar"].get("c"))
+                 worst_case=pos["worst_case"], bar_close=evidence["bar"].get("c"), entry_tag=_grade["entry_tag"],
+                 entry_composite=_grade["entry_composite"], entry_gate_margin=_grade["entry_gate_margin"])
         return pos
 
     def _wait_fill(self, o: dict) -> dict:
@@ -1343,7 +1388,9 @@ class DailyPaperRunner:
         try:
             FL.log_fill(str(self.run_dir / "fills.jsonl"), pos["cid"], legs, spot=spot, now=now, event=kind,
                         fill_price=px, qty=qty, extra={"strategy": pos.get("strategy"), "structure": pos["plan"]["structure"],
-                                                        "mae_mfe": pos.get("mae_mfe")})
+                                                        "mae_mfe": pos.get("mae_mfe"), "entry_tag": pos.get("entry_tag"),
+                                                        "entry_composite": pos.get("entry_composite"),
+                                                        "entry_gate_margin": pos.get("entry_gate_margin")})
         except Exception as e:
             self.log("FILL_LOG_FAILED", err=str(e)[:120])
 
@@ -1410,6 +1457,8 @@ class DailyPaperRunner:
             if value >= TRAIL_TRIGGER * e:
                 pos["be_armed"] = True
             if now.timestamp() - pos["filled_ts"] >= NO_PROGRESS_MIN * 60 and value <= e:
+                self.log("NO_PROGRESS_EXIT", cid=pos.get("cid"), minutes_since_entry=round((now.timestamp() - pos["filled_ts"]) / 60.0, 1),
+                         limit_min=NO_PROGRESS_MIN)
                 return "no progress in 75 minutes"
         if t >= HARD_FLAT:
             return "hard flat 2:55 PM"
@@ -1551,7 +1600,10 @@ class DailyPaperRunner:
                "outcome": "win" if pnl > 0 else ("loss" if pnl < 0 else "flat"),
                "contract_label": plan_label(pos["plan"]), "mae_mfe": pos.get("mae_mfe"),
                "wall_tags_entry": pos.get("wall_tags_entry"), "wall_tags_exit": pos.get("wall_tags_exit"),   # log-only tags
-               "take_profit_underlying": pos.get("tp_underlying"), "take_profit_basis": pos.get("tp_source"), **tags}
+               "take_profit_underlying": pos.get("tp_underlying"), "take_profit_basis": pos.get("tp_source"),
+               "entry_tag": pos.get("entry_tag"), "entry_composite": pos.get("entry_composite"),
+               "entry_trend_confirmed": pos.get("entry_trend_confirmed"), "entry_gate_margin": pos.get("entry_gate_margin"),
+               "entry_number": pos.get("entry_number"), **tags}
         self.track_path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.track_path, "a") as f:
             f.write(json.dumps(row, default=str) + "\n")
@@ -1765,6 +1817,14 @@ class DailyPaperRunner:
                 "pnl": round(sum(p.get("pnl") or 0 for p in rows), 2), "by_strategy": by,
                 "open_positions_left": len(self.st["positions"]), "checkpoints": self.st["checkpoints_done"],
                 "scorings": len(self.st["scorings"])}
+        # Sit-out score for today (display only): realized P&L vs $0 for staying flat, and the A-grade / quota split.
+        _day = {"trades": len(rows), "pnl": card["pnl"], "flat": 0.0, "vs_flat": card["pnl"],
+                "result": "ahead" if card["pnl"] > 0 else ("behind" if card["pnl"] < 0 else "even"),
+                "target": "under" if len(rows) < PM.DAILY_TARGET_MIN else ("over" if len(rows) > PM.DAILY_TARGET_MAX else "in")}
+        for _k in (PM.TAG_A, PM.TAG_QUOTA, PM.TAG_NONE):
+            _rs = [p for p in rows if PM.row_tag(p) == _k]
+            _day[_k] = {"trades": len(_rs), "pnl": round(sum(p.get("pnl") or 0 for p in _rs), 2)}
+        card["sitout_today"] = _day
         try:
             trades = [json.loads(l) for l in Path(self.track_path).read_text().splitlines() if l.strip()]
             card["week"] = PM.build_scorecard(trades, now).get("week")

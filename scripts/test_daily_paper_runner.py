@@ -48,6 +48,7 @@ class FakeData:
         self.gex = gex; self.vol = vol; self._tickets = tickets or []; self.quotes_ok = quotes_ok; self.iwm_ok = iwm_ok
         self.asked = []
         self.quote_override = {}
+        self.quote_age = 0.0                     # seconds old every fake quote claims to be
 
     def px(self, sym, now):
         i = int((now - ct(8, 30, 0)).total_seconds() // 60) - 1
@@ -77,13 +78,13 @@ class FakeData:
         for o in occs:
             if o in self.quote_override:
                 v = self.quote_override[o](now) if callable(self.quote_override[o]) else self.quote_override[o]
-                out[o] = {"bid": v, "ask": v, "mid": v, "source": "fake"}
+                out[o] = {"bid": v, "ask": v, "mid": v, "source": "fake", "ts": now.timestamp() - self.quote_age}
                 continue
             p = TI.parse_occ(o)
             s = self.px(p["underlying"], now)
             intr = max(s - p["strike"], 0) if p["right"] == "C" else max(p["strike"] - s, 0)
             m = round(intr + 1.2 * math.exp(-abs(s - p["strike"]) / 4.0) + 0.05, 2)
-            out[o] = {"bid": m - 0.01, "ask": m + 0.01, "mid": m, "iv": 0.2, "delta": 0.5, "source": "fake"}
+            out[o] = {"bid": m - 0.01, "ask": m + 0.01, "mid": m, "iv": 0.2, "delta": 0.5, "source": "fake", "ts": now.timestamp() - self.quote_age}
         return out
 
     def walls(self, sym, now):
@@ -1344,6 +1345,135 @@ class TestWrapper(unittest.TestCase):
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertTrue(W.lock_held(lk.name))
         os.unlink(lk.name)
+
+class TestSitOutRecord(unittest.TestCase):
+    """Sit-out score: the tag is recorded on the fill and the trade row, from the composite the runner already holds.
+    It never changes whether an entry happens."""
+
+    def _enter(self, tmp, data=None, level=0.0):
+        r, br, d = make_runner(tmp, data=data)
+        r.start(ct(8, 30)); step(r, ct(10, 0))
+        armed_cand(r, now=ct(10, 0), level=level)
+        for m in range(1, 12):
+            step(r, ct(10, m))
+        return r, br
+
+    def test_a_grade_fill_records_composite_margin_and_tag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, br = self._enter(tmp)
+            p = r.st["positions"][0]
+            self.assertEqual(p["entry_tag"], "a_grade")
+            self.assertGreaterEqual(p["entry_composite"], C.LEAN_CUT)
+            self.assertTrue(p["entry_trend_confirmed"]); self.assertGreaterEqual(p["entry_gate_margin"], 0)
+            self.assertAlmostEqual(p["entry_gate_margin"], round(p["entry_composite"] - C.LEAN_CUT, 4), places=4)
+            self.assertEqual(p["entry_number"], 1)
+            fills = [json.loads(x) for x in (Path(r.run_dir) / "fills.jsonl").read_text().splitlines()]
+            e = [f for f in fills if f.get("event") == "entry"][0]
+            self.assertEqual((e["entry_tag"], e["entry_composite"]), ("a_grade", p["entry_composite"]))
+            log = [x for x in read_log(r) if x.get("ev") == "ENTRY_FILLED"][0]
+            self.assertEqual(log["entry_tag"], "a_grade")
+
+    def test_flat_market_fill_is_a_quota_trade_and_still_enters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, br = self._enter(tmp, data=FakeData(path=lambda i: 700.0))
+            p = r.st["positions"][0]
+            self.assertEqual(p["entry_tag"], "quota")
+            self.assertLess(abs(p["entry_composite"]), C.LEAN_CUT); self.assertLess(p["entry_gate_margin"], 0)
+
+    def test_trade_row_and_daily_card_carry_the_tag_and_sit_out_numbers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, br = self._enter(tmp, data=FakeData(path=lambda i: 700.0))
+            pos = r.st["positions"][0]
+            r._book_exit(pos, round(pos["entry_net"] - 0.2, 4), "test", ct(11, 0))
+            row = json.loads(Path(r.track_path).read_text().splitlines()[-1])
+            self.assertEqual((row["entry_tag"], row["entry_number"]), ("quota", 1))
+            self.assertEqual(row["entry_composite"], pos["entry_composite"]); self.assertEqual(row["entry_gate_margin"], pos["entry_gate_margin"])
+            card = r.finish(ct(15, 0))
+            so = card["sitout_today"]
+            self.assertEqual((so["trades"], so["flat"], so["vs_flat"], so["pnl"]), (1, 0.0, card["pnl"], card["pnl"]))
+            self.assertLess(card["pnl"], 0); self.assertEqual(so["result"], "behind"); self.assertEqual(so["target"], "under")
+            self.assertEqual((so["quota"]["trades"], so["a_grade"]["trades"]), (1, 0))
+            self.assertEqual(card["week"]["sitout"]["totals"]["trades"], 1)            # the weekly card carries the same score
+
+    def test_no_gate_reads_the_tag(self):
+        src = Path(D.__file__).read_text()
+        self.assertNotIn("entry_tag", src[src.index("def _price_gates"):src.index("def _input_refusals")])
+
+class TestQuoteAgeFailsClosed(unittest.TestCase):
+    """CIO tightening (Dec 15): an option quote older than 60 s at arming blocks arming (logged); fresh quotes arm as before."""
+
+    def _score(self, tmp, age, symbol="SPY"):
+        d = FakeData(); d.quote_age = age
+        r, br, _ = make_runner(tmp, data=d)
+        r.start(ct(8, 30)); step(r, ct(10, 0))
+        cand = {"cid": "Q-1", "source": "strategy", "strategy": "opening_range_break", "label": "t", "symbol": symbol,
+                "direction": "long", "right": "C", "dte": 1, "structure": "vertical", "fade": False,
+                "trigger": {"op": ">", "level": 1.0, "kind": "close"}, "invalidate": {"op": "<", "level": 600.0}, "target": None,
+                "composite": 1.0, "trend_confirmed": True}
+        regime = r._regime(ct(10, 0))
+        return r, r.evaluate(cand, regime, ct(10, 0))
+
+    def test_quote_epoch_parses_alpaca_timestamps(self):
+        self.assertEqual(D.quote_epoch("2026-12-16T15:30:00.123456789Z"), datetime(2026, 12, 16, 15, 30, 0, 123456, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(D.quote_epoch(1234.5), 1234.5)
+        for bad in (None, "", "garbage", True):
+            self.assertIsNone(D.quote_epoch(bad))
+
+    def test_age_rule_boundaries(self):
+        now = ct(10, 0)
+        for age, blocked in ((0, False), (59, False), (60, False), (61, True), (300, True), (-30, False), (-90, True)):
+            why = D.quote_age_refusal("X", {"ts": now.timestamp() - age}, now)
+            self.assertEqual(why is not None, blocked, age)
+        self.assertIn("no timestamp", D.quote_age_refusal("X", {"mid": 1.0}, now))      # no timestamp fails closed too
+        self.assertIn("no timestamp", D.quote_age_refusal("X", None, now))
+
+    def test_stale_quote_blocks_arming_and_is_logged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, res = self._score(tmp, 61)
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("seconds old" in x and "not armed" in x for x in res["reasons"]), res["reasons"])
+            ev = [x for x in read_log(r) if x.get("ev") == "ARMING_BLOCKED_STALE_QUOTE" and x.get("cid") == "Q-1"]
+            self.assertEqual(len(ev), 1); self.assertEqual(ev[0]["limit_sec"], 60)
+
+    def test_fresh_quote_still_arms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, res = self._score(tmp, 5)
+            self.assertFalse([x for x in read_log(r) if x.get("ev") == "ARMING_BLOCKED_STALE_QUOTE"])
+            self.assertFalse(any("option quote is" in x for x in res["reasons"]), res["reasons"])
+            self.assertTrue(r.st["armed"] or r.st["positions"], "fresh quotes: the 10:00 scoring still arms the rule-based setup")
+
+    def test_stale_quote_never_arms_through_a_scoring(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = FakeData(); d.quote_age = 120
+            r, br, _ = make_runner(tmp, data=d)
+            r.start(ct(8, 30))
+            for m in range(0, 70, 5):
+                step(r, ct(9, 0) + timedelta(minutes=m))
+            self.assertEqual(r.st["armed"], {}); self.assertEqual(br.orders, [])
+
+
+class TestNoProgressExitLogged(unittest.TestCase):
+    def test_75_minute_exit_logs_minutes_since_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, br, d = make_runner(tmp)
+            r.start(ct(8, 30))
+            p = {"dte0": False, "entry_net": 2.0, "filled_ts": ct(10, 0).timestamp(), "direction": "long", "cid": "NP-1",
+                 "mae_mfe": {"low": 2, "high": 2}}
+            self.assertIsNone(r.exit_reason(dict(p), 1.9, [], ct(11, 14)))
+            self.assertIn("no progress", r.exit_reason(dict(p), 1.9, [], ct(11, 16)))
+            ev = [x for x in read_log(r) if x.get("ev") == "NO_PROGRESS_EXIT"]
+            self.assertEqual(len(ev), 1); self.assertEqual((ev[0]["cid"], ev[0]["minutes_since_entry"], ev[0]["limit_min"]), ("NP-1", 76.0, 75))
+
+
+class TestHeaderAndControlWording(unittest.TestCase):
+    def test_walls_are_not_listed_as_an_event_and_kill_does_not_say_exit(self):
+        hdr = D.__doc__
+        self.assertNotIn("a wall / expected-move boundary touched", hdr)
+        self.assertIn("walls are log-only", hdr)
+        rc = (HERE / "runner_control.py").read_text()
+        self.assertNotIn("and exits.", rc); self.assertNotIn("log RUNNER_KILLED and exit.", rc)
+        self.assertIn("keep running", rc)
+
 
 if __name__ == "__main__":
     unittest.main()

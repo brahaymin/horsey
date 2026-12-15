@@ -8,7 +8,7 @@
   python scripts/runner_control.py release TICKET_ID                       give it back to the runner
 
 A manual close of any paper position MUST start with 'kill'. The runner checks the flag every loop, places nothing,
-logs RUNNER_KILLED and exits. Clear it only after the manual close is done and the runner is not running.
+logs RUNNER_KILLED and keeps running with every order held (it does not exit). Clear it only after the manual close is done and the runner is not running.
 """
 import argparse
 import importlib.util
@@ -44,7 +44,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if a.cmd == "kill":
         p = RO.set_kill(a.reason, a.by, a.run_dir)
-        print(f"KILL flag SET at {p}\nThe runner will place no more orders (entries or exits), log RUNNER_KILLED and exit.")
+        print(f"KILL flag SET at {p}\nThe runner will place no more orders (entries or exits), log RUNNER_KILLED and keep running with every order held.")
         return 0
     if a.cmd == "clear":
         print("KILL flag cleared." if RO.clear_kill(a.run_dir) else "No KILL flag was set.")

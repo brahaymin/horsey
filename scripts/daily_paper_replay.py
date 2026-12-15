@@ -177,7 +177,7 @@ class ReplayData:
                 self.missing_quotes.add(o)
                 continue                      # no print in the last 30 minutes: no quote
             c = float(done[-1]["c"])
-            out[o] = {"bid": c, "ask": c, "mid": c, "iv": None, "delta": None, "source": "5m option bar close (replay)",
+            out[o] = {"bid": c, "ask": c, "mid": c, "iv": None, "delta": None, "source": "5m option bar close (replay)", "ts": now.timestamp(),   # replay prices are as-of the bar; stamped at the replay clock
                       "bar_t": done[-1]["t"]}
         return out
 
