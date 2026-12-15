@@ -50,14 +50,15 @@ def status(root: Path = ROOT, now: datetime | None = None) -> dict:
             "run_folder_exists": run_dir.exists()}
 
 
-def command(root: Path = ROOT) -> list:
-    return [sys.executable, str(HERE / "daily_paper_runner.py"), "run"]
+def command(root: Path = ROOT, no_tickets: bool = False) -> list:
+    return [sys.executable, str(HERE / "daily_paper_runner.py"), "run"] + (["--no-tickets"] if no_tickets else [])
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--background", action="store_true")
     ap.add_argument("--status", action="store_true")
+    ap.add_argument("--no-tickets", action="store_true", help="strategy modules only; Tactician tickets stay with the RTH engine")
     a = ap.parse_args(argv)
     if a.status:
         for k, v in status().items():
@@ -68,11 +69,11 @@ def main(argv=None) -> int:
         return 0
     env = {**os.environ, "HORSEY_ROOT": str(ROOT)}
     if not a.background:
-        return subprocess.call(command(), cwd=str(ROOT), env=env)
+        return subprocess.call(command(no_tickets=a.no_tickets), cwd=str(ROOT), env=env)
     out = ROOT / "pod" / "paper_runs" / (datetime.now(CT).date().isoformat() + "_runner.out")
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(out, "a") as fh:
-        p = subprocess.Popen(command(), cwd=str(ROOT), env=env, stdout=fh, stderr=subprocess.STDOUT,
+        p = subprocess.Popen(command(no_tickets=a.no_tickets), cwd=str(ROOT), env=env, stdout=fh, stderr=subprocess.STDOUT,
                              stdin=subprocess.DEVNULL, start_new_session=True)
     print(f"daily paper runner started in the background (pid {p.pid})")
     return 0

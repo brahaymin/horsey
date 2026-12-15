@@ -747,6 +747,7 @@ class TestWrapper(unittest.TestCase):
     def test_wrapper_command_and_status(self):
         import run_daily_paper as W
         self.assertEqual(W.command()[-2:], [str(Path(D.__file__).resolve().parent / "daily_paper_runner.py"), "run"])
+        self.assertEqual(W.command(no_tickets=True)[-1], "--no-tickets")
         with tempfile.TemporaryDirectory() as td:
             st = W.status(root=Path(td), now=ct(9, 0))
             self.assertEqual(set(st), {"session", "runner_running", "kill_flag_set", "run_folder_exists"})

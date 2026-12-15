@@ -1562,7 +1562,11 @@ def run_live(args) -> int:
         print("another daily paper runner is already running: exit")
         return 0
     run_dir = ROOT / "pod" / "paper_runs" / session.isoformat()
-    r = DailyPaperRunner(session, LiveData(session), PaperBroker(), run_dir=run_dir,
+    data = LiveData(session)
+    if getattr(args, "no_tickets", False):
+        # strategy modules only: Tactician tickets stay with the RTH engine (one execution path per ticket)
+        data.tickets = lambda *a, **k: []
+    r = DailyPaperRunner(session, data, PaperBroker(), run_dir=run_dir,
                          track_path=ROOT / "pod" / "track_record" / "trades.jsonl", mode="live")
     while hm(datetime.now(CT)) < (8, 30):
         time.sleep(15)
@@ -1585,7 +1589,8 @@ def run_live(args) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Horsey daily multi-strategy paper runner (paper host only)")
     sp = ap.add_subparsers(dest="cmd", required=True)
-    sp.add_parser("run", help="live paper session (08:30-15:00 CT)")
+    rn = sp.add_parser("run", help="live paper session (08:30-15:00 CT)")
+    rn.add_argument("--no-tickets", action="store_true", help="strategy modules only; leave Tactician tickets to the RTH engine")
     rp = sp.add_parser("replay", help="offline replay with a fake broker (no orders)")
     rp.add_argument("--date", default="2026-12-11")
     rp.add_argument("--out", default=None)
