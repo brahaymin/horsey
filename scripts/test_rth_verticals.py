@@ -71,6 +71,28 @@ class VerticalGates(F._FW):
             rth.underlying_working_stop = orig
         self.assertIsNone(f); self.assertIn("underlying stop distance unknown", why)
 
+    # ---- walls are LOG-ONLY on the paper path (CIO firewall policy, Dec 15)
+    def _gates_with_doc(self, doc):
+        t = VERT(); t = {**t, "underlying_target": 766.0, "underlying_stop": 761.0}
+        bars = T.or_bars(759.0, 760.4) + [bar(9, 50, 761.0, 761.6, 760.9, 761.5)]
+        return rth.arm_time_gates(_Q, t, rth.parse_ticket_rules(t), {}, bars, at(10, 0), {"events": []}, False, doc, cfg_on())
+
+    def test_paper_vertical_is_not_held_by_missing_stale_or_midrange_walls(self):
+        good = self._gates_with_doc(F.latest_walls(756, 761, f"{F.DAY_S}T09:50:00-0600"))
+        self.assertEqual(good["action"], "submit", good.get("why"))
+        for label, doc in (("mid-range", F.latest_walls(740, 780, f"{F.DAY_S}T09:50:00-0600")),
+                           ("stale", F.latest_walls(756, 761, f"{F.DAY_S}T06:00:00-0600")),
+                           ("missing", F.latest_walls(None, None, f"{F.DAY_S}T09:50:00-0600"))):
+            out = self._gates_with_doc(doc)
+            self.assertNotIn(out.get("kind"), ("WALL_STALE",), label)
+            self.assertIn("Wall check (log only", str(out.get("why", "")), label)
+            self.assertEqual(out["action"], good["action"], label)
+        self.assertIsNotNone(self._gates_with_doc(F.latest_walls(740, 780, f"{F.DAY_S}T09:50:00-0600"))["ticket"]["wall_check_log"])
+
+    def test_wall_result_is_recorded_on_the_ticket_as_a_log_tag(self):
+        out = self._gates_with_doc(F.latest_walls(740, 780, f"{F.DAY_S}T09:50:00-0600"))
+        self.assertFalse(out["ticket"]["wall_check_log"]["ok"]); self.assertEqual(out["ticket"]["wall_check_log"]["code"], "mid_range")
+
     def test_engine_default_is_on(self):
         rth.ENGINE_DEFAULTS["paper_vertical_default"] = True
         try:

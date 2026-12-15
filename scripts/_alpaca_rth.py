@@ -2372,7 +2372,12 @@ def arm_time_gates(pe, ticket: dict, rules: dict, meta: dict, bars_5m: List[dict
     spot = done[-1]["c"] if done else None
     wc = wall_check(spot, now, latest_doc, cfg)
     why = wc["why"]
-    if not wc["ok"]:
+    # WALLS ARE LOG-ONLY on the paper path (CIO firewall policy, Dec 15): a missing / stale / mid-range wall result is
+    # recorded on the ticket and never holds a paper entry. The live (non-paper) context keeps firewall check 5 unchanged.
+    wall_log = {"ok": bool(wc["ok"]), "why": why, "code": wc.get("code"), "age_min": wc.get("age_min")}
+    if _pv and not wc["ok"]:
+        why = "Wall check (log only, never a gate): " + why.replace("; entry held (fail closed)", "").replace("; entry held", "")
+    if not wc["ok"] and not _pv:
         out = {"action": "hold", "ticket": ticket, "why": why}
         if wc["code"] == "stale":
             out.update({"kind": "WALL_STALE", "wall_age_min": wc["age_min"]})
@@ -2411,6 +2416,7 @@ def arm_time_gates(pe, ticket: dict, rules: dict, meta: dict, bars_5m: List[dict
     meta = {**meta, "size_factor": min(1.0, rel), "size_factors": factors, "size_reasons": reasons,
             "size_factor_vs_base": total, "size_factors_applied_at_staging": pre}
     t = dict(ticket)
+    t["wall_check_log"] = wall_log if _pv else None
     t["gex45_check"] = {**g45_info, "cap_applied": g45 < GEX45_CAP_DOLLARS}
     mult = 100 if not _is_stock(t) else 1
     if "staged_entry" not in t:  # first arm: freeze the staged card values once
