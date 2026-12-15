@@ -405,11 +405,167 @@ def main():
         "expired": expired,
         "entries_today": st.get("entries"),
     }
+    try:
+        out["paper_runner"] = paper_runner_section(ROOT, now)
+    except Exception as e:
+        out["paper_runner"] = {"title": "Daily paper runner", "status": "Unavailable (" + type(e).__name__ + ")"}
     tmp = OUT + ".tmp"
     with open(tmp, "w") as f: json.dump(out, f, indent=1, ensure_ascii=False)
     os.replace(tmp, OUT)
     print(json.dumps({"ok": True, "state": os.path.basename(state_path or ""), "tickets": [(r["ticket"], r["status"]) for r in rows],
                       "updated": out["runner"]["state_updated_label"], "age_min": round(age_min, 1) if age_min is not None else None}))
+
+# ---------------------------------------------------------------- daily paper runner (checkpoint snapshot + candidates)
+PR_DIR = os.path.join(ROOT, "pod", "paper_runs")
+GRADE_WORDS = {"TRADE": "trade grade", "LEAN": "lean", "NO_EDGE": "no edge"}
+STATUS_WORDS = {"armed": "Armed", "refused": "Refused", "finished": "Finished", "entered": "Entered", "pending": "Waiting"}
+FACTOR_WORDS = {"breadth_proxy": "breadth", "nyse_tick": "NYSE TICK", "cum_delta": "cumulative delta", "rvol": "relative volume"}
+
+
+def _day_label(iso):
+    try:
+        d = datetime.fromisoformat(str(iso)[:10])
+        return f"{d.strftime('%a')} {MON[d.month-1]} {d.day}"
+    except Exception:
+        return None
+
+
+def _num(v, nd=2):
+    try:
+        return f"{float(v):,.{nd}f}"
+    except Exception:
+        return None
+
+
+def _plain(txt, names):
+    s = clean(txt)
+    for cid, lab in names.items():
+        s = s.replace(cid, lab)
+    s = re.sub(r"\b[a-z]+(?:_[a-z0-9]+)+\b", lambda m: m.group(0).replace("_", " "), s)   # no snake_case on screen
+    s = re.sub(r"(?:/[\w.-]+){2,}", "", s)                                               # no paths
+    s = re.sub(r"\b5m close\b", "5-minute close", s)
+    return s.strip()
+
+
+def _pnl(v):
+    try:
+        x = float(v)
+    except Exception:
+        return None
+    return ("−" if x < 0 else "+") + "$" + f"{abs(x):,.2f}"
+
+
+def _when(lbl, iso):
+    return _pr_label(lbl) if str(lbl or "").startswith("checkpoint ") else _pr_label(lbl) + " · " + (ct_label(iso) or "")
+
+
+def _pr_label(lbl):
+    s = str(lbl or "")
+    m = re.match(r"^checkpoint (\d{1,2}):(\d{2})$", s)
+    if m:
+        h, mi = int(m.group(1)), m.group(2)
+        return f"{(h - 1) % 12 + 1}:{mi} {'AM' if h < 12 else 'PM'} CT checkpoint"
+    if s.startswith("event: "):
+        return "Event re-score: " + s[7:]
+    return s
+
+
+def _cand_name(c):
+    if str(c.get("cid", "")).startswith("ITGT-"):
+        return c["cid"]
+    return f"{c.get('label') or 'Setup'} · {c.get('symbol') or ''} {'long' if c.get('direction') == 'long' else 'short'}".strip()
+
+
+def paper_runner_section(root=None, now=None):
+    root = root or ROOT
+    now = now or datetime.now(CT)
+    base = os.path.join(root, "pod", "paper_runs")
+    days = sorted(d for d in (os.listdir(base) if os.path.isdir(base) else [])
+                  if re.match(r"^\d{4}-\d{2}-\d{2}$", d) and os.path.isdir(os.path.join(base, d)) and d <= now.date().isoformat())
+    out = {"title": "Daily paper runner", "paper_only": True}
+    today = now.date().isoformat()
+    if not days:
+        out.update(status=f"No runner session yet ({_day_label(today)})", session_label=_day_label(today))
+    else:
+        d = days[-1]
+        rd = os.path.join(base, d)
+        snaps = sorted(glob.glob(os.path.join(rd, "snapshot_*.json")))
+        cands = sorted(glob.glob(os.path.join(rd, "candidates_*.json")))
+        snap = rj(snaps[-1]) if snaps else None
+        cj = rj(cands[-1]) if cands else None
+        st = rj(os.path.join(rd, "state.json")) or {}
+        out["session_label"] = _day_label(d) + ("" if d == today else " (latest session)")
+        out["status"] = "Session in progress" if (d == today and not os.path.exists(os.path.join(rd, "scorecard.json"))) else "Session finished"
+        out["checkpoints_done"] = [_pr_label("checkpoint " + str(k)) for k in sorted(st.get("checkpoints_done") or [])] \
+            if isinstance(st.get("checkpoints_done"), list) else []
+        if snap:
+            out.update(_snapshot_rows(snap))
+        if cj:
+            out["candidates"] = _candidate_rows(cj)
+            out["candidates_label"] = _when(cj.get("label"), cj.get("ct"))
+        sc = rj(os.path.join(rd, "scorecard.json"))
+        if sc:
+            out["scorecard"] = {"trades": sc.get("trades_n", sc.get("trades") if isinstance(sc.get("trades"), int) else None),
+                                "pnl": _pnl(sc.get("pnl")), "wins": sc.get("wins")}
+    rep = sorted(glob.glob(os.path.join(base, "replay_*", "replay_report.json")))
+    if rep:
+        r = rj(rep[-1]) or {}
+        names = {}
+        trades = [{"setup": t.get("strategy"), "contract": t.get("contract"), "qty": t.get("qty"),
+                   "entry": f"{money(t.get('entry_net'))} at {t.get('entry_ct')} CT", "exit": f"{money(t.get('exit_net'))} at {t.get('exit_ct')} CT",
+                   "why_exit": _plain(t.get("exit_reason"), names), "pnl": _pnl(t.get("pnl"))} for t in r.get("trades") or []]
+        act = r.get("actual") or {}
+        ck = r.get("checks") or {}
+        out["replay"] = {"label": f"Offline replay of {_day_label(r.get('session'))} (fake broker, bar-close fills)",
+                         "pnl": _pnl(r.get("pnl")), "trades": trades, "actual_pnl": _pnl(act.get("strategy_pnl")),
+                         "actual_trades": act.get("trades"),
+                         "checks": [{"check": "No contract swaps", "ok": bool(ck.get("no_swaps"))},
+                                    {"check": "No entries before a completed trigger bar", "ok": bool(ck.get("no_pre_trigger_entries"))},
+                                    {"check": "Entry window and 2:55 PM flat held", "ok": bool(ck.get("window_holds")) and bool(ck.get("all_flat_by_1455", True))},
+                                    {"check": "Disarmed ticket never re-armed", "ok": bool(ck.get("itgt_0611_4_disarmed"))}]}
+    return out
+
+
+def _snapshot_rows(snap):
+    reg = snap.get("regime") or {}
+    g = reg.get("gamma") or {}
+    vt = reg.get("vol_term") or {}
+    regime = [{"label": "Gamma regime (prior-day SqueezeMetrics)",
+               "value": ({"negative": "Negative", "positive": "Positive"}.get(g.get("sign")) or "Unavailable")
+                        + (f" · as of {_day_label(g.get('date'))}" if g.get("date") else "")},
+              {"label": "VIX vs VIX3M",
+               "value": (f"{_num(vt.get('vix'))} / {_num(vt.get('vix3m'))} · " + ("backwardation" if vt.get("state") == "backwardation" else "contango"))
+                        if vt.get("vix") and vt.get("vix3m") else "Unavailable"}]
+    syms = []
+    for sym, c in (snap.get("symbols") or {}).items():
+        em = (c.get("expected_move") or {}).get("em")
+        eb = c.get("em_bounds") or {}
+        w = c.get("walls") or {}
+        comp = c.get("composite")
+        syms.append({"symbol": sym, "price": _num(c.get("price")),
+                     "composite": (f"{comp:+.2f} · {GRADE_WORDS.get(c.get('grade'), 'no edge')}" if isinstance(comp, (int, float)) else "Unavailable"),
+                     "trend": "Confirmed" if c.get("trend_confirmed") else "Not confirmed",
+                     "expected_move": (f"±{_num(em)} · {_num(eb.get('lower'))} to {_num(eb.get('upper'))}" if em else "Unavailable"),
+                     "walls": (" · ".join(x for x in [f"Call wall {_num(w.get('call_wall'), 0)}" if w.get("call_wall") else "",
+                                                      f"Put wall {_num(w.get('put_wall'), 0)}" if w.get("put_wall") else ""] if x) or "Unavailable"),
+                     "missing_inputs": ", ".join(FACTOR_WORDS.get(u, u.replace("_", " ")) for u in c.get("unavailable") or []) or "None"})
+    return {"snapshot_label": _when(snap.get("label"), snap.get("ct")), "regime": regime, "symbols": syms,
+            "kill_flag": "Set: no orders" if snap.get("kill_flag") else "Clear"}
+
+
+def _candidate_rows(cj):
+    cs = cj.get("candidates") or []
+    names = {c["cid"]: _cand_name(c) for c in cs if c.get("cid")}
+    rows = []
+    for c in cs:
+        t = c.get("trigger") or {}
+        trig = (f"5-minute close {'above' if t.get('op') == '>' else 'below'} {_num(t.get('level'))}" if t.get("level") is not None else "No plain price trigger")
+        rows.append({"setup": names.get(c.get("cid")) or "Setup", "symbol": c.get("symbol"),
+                     "status": STATUS_WORDS.get(c.get("status"), "Waiting"), "plan": _plain(c.get("plan"), names) if c.get("plan") else "—",
+                     "trigger": trig, "why": " · ".join(_plain(x, names) for x in (c.get("reasons") or [])) or "Passed every gate",
+                     "flags": " · ".join(_plain(x, names) for x in (c.get("flags") or []))})
+    return rows
+
 
 def build():
     main()

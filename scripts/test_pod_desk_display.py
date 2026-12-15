@@ -209,5 +209,75 @@ class PodDeskDisplayTest(unittest.TestCase):
         self.assertIn("Current stop: 5-minute close below SPY 710.0", self.rows()["ITGT-0611-2"]["stop_target"])
 
 
+
+class PaperRunnerSectionTest(unittest.TestCase):
+    """Checkpoint snapshot + candidates from the daily paper runner: plain labels only."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        make_fixture(self.root)
+        self.mod = load_builder(self.root)
+        from datetime import datetime as _dt
+        from zoneinfo import ZoneInfo as _Z
+        self.now = _dt(2026, 12, 16, 10, 40, tzinfo=_Z("America/Chicago"))
+
+    def tearDown(self):
+        os.environ.pop("HORSEY_ROOT", None)
+        self.tmp.cleanup()
+
+    def write_run(self):
+        rd = self.root / "pod" / "paper_runs" / "2026-12-16"
+        rd.mkdir(parents=True)
+        (rd / "state.json").write_text(json.dumps({"checkpoints_done": ["09:00", "10:30"]}))
+        snap = {"label": "checkpoint 10:30", "ct": "2026-12-16T10:30:05-06:00",
+                "regime": {"gamma": {"sign": "negative", "date": "2026-12-15"}, "vol_term": {"vix": 17.1, "vix3m": 19.2, "state": "contango"}},
+                "symbols": {"SPY": {"price": 700.1, "composite": 0.95, "grade": "LEAN", "trend_confirmed": True,
+                                    "expected_move": {"em": 6.2}, "em_bounds": {"lower": 694.0, "upper": 706.4},
+                                    "walls": {"call_wall": 705, "put_wall": 695}, "unavailable": ["nyse_tick", "cum_delta"]}},
+                "kill_flag": True}
+        cands = {"label": "event: SPY composite crossed +0.89", "ct": "2026-12-16T10:35:05-06:00", "candidates": [
+            {"cid": "OPENING-RANGE-BREAK-SPY-LONG-1216-1", "label": "Opening-range break with trend", "symbol": "SPY", "direction": "long",
+             "status": "armed", "plan": "SPY Dec 17 $700/$705 Call debit spread", "trigger": {"op": ">", "level": 701.2}, "reasons": [], "flags": []},
+            {"cid": "VWAP-2SD-CONTINUATION-SPY-LONG-1216-1", "label": "VWAP 2-sigma continuation", "symbol": "SPY", "direction": "long",
+             "status": "refused", "plan": "", "trigger": {"op": ">", "level": 703.0},
+             "reasons": ["Already have a bullish SPY trade open (OPENING-RANGE-BREAK-SPY-LONG-1216-1); one expression per view.",
+                         "leg SPY261217C00700000 at /workspace/horsey/pod/x.json had premium_stop_gate fail"], "flags": []}]}
+        (rd / "snapshot_1030.json").write_text(json.dumps(snap))
+        (rd / "candidates_1035_event.json").write_text(json.dumps(cands))
+
+    def test_no_session_yet(self):
+        sec = self.mod.paper_runner_section(str(self.root), self.now)
+        self.assertTrue(sec["status"].startswith("No runner session yet"))
+
+    def test_snapshot_and_candidates_plain_labels(self):
+        self.write_run()
+        sec = self.mod.paper_runner_section(str(self.root), self.now)
+        self.assertEqual(sec["checkpoints_done"], ["9:00 AM CT checkpoint", "10:30 AM CT checkpoint"])
+        self.assertEqual(sec["kill_flag"], "Set: no orders")
+        self.assertEqual([c["status"] for c in sec["candidates"]], ["Armed", "Refused"])
+        self.assertIn("Opening-range break with trend", sec["candidates"][1]["why"])
+        blob = json.dumps(sec, ensure_ascii=False)
+        self.assertEqual(OCC.findall(blob), []); self.assertEqual(UUID.findall(blob), [])
+        self.assertNotIn("/workspace", blob); self.assertNotIn("pod/", blob)
+        self.assertNotIn("OPENING-RANGE-BREAK", blob)
+        def vals(o):
+            if isinstance(o, dict):
+                for v in o.values():
+                    yield from vals(v)
+            elif isinstance(o, list):
+                for v in o:
+                    yield from vals(v)
+            elif isinstance(o, str):
+                yield o
+        for v in vals(sec):                                   # visible values only (keys are not shown)
+            self.assertNotRegex(v, r"\b[a-z]+_[a-z0-9_]+\b")
+        self.assertIn("NYSE TICK", sec["symbols"][0]["missing_inputs"])
+
+    def test_build_includes_section(self):
+        self.write_run()
+        out = self.mod.build()
+        self.assertIn("paper_runner", out)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
