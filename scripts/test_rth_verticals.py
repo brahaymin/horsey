@@ -129,11 +129,15 @@ class VerticalGates(F._FW):
         g = self.gates(VERT())
         self.assertEqual(g["action"], "submit", g["why"])
         self.assertLessEqual(450 + VX.worst_case(g["ticket"]["entry"], g["ticket"]["quantity"]), 825)
-        self.p.set(rth, "blotter_rows", lambda: [iwm, F.RECLAIM(ticket_id="OPEN-STOCK", status="filled_paper")])
+        self.p.set(rth, "blotter_rows", lambda: [iwm, F.RECLAIM(ticket_id="OPEN-STOCK", status="filled_paper", direction="short")])
         self.assertEqual(self.gates(VERT())["action"], "submit")                       # an open stock ticket is not in the pair cap
         self.p.set(rth, "blotter_rows", lambda: [dict(iwm, quantity=5, entry=1.65)])   # $825 already used
         g = self.gates(VERT())
         self.assertEqual(g["action"], "skip"); self.assertIn("825", g["why"])
+
+    def test_open_stock_same_direction_is_same_view(self):
+        self.p.set(rth, "blotter_rows", lambda: [F.RECLAIM(ticket_id="OPEN-STOCK", status="filled_paper")])
+        self.assertEqual(self.gates(VERT())["action"], "hold")
 
     def test_live_context_unchanged(self):
         on = self.gates(CALL(execution_mode="live_account"), meta={}, pe_=type("S", (_Q,), {"quotes": {T.OCC_C: (1.98, 2.02)}}))
