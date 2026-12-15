@@ -627,17 +627,12 @@ class TestTwoLegExit(unittest.TestCase):
         self.assertEqual(self.br.orders[-1]["body"]["qty"], "1")
         self.assertGreaterEqual(self.br.pos.get(L, 0), 0)                            # never sold below zero
 
-    def test_unmatched_legs_send_nothing_and_flag_for_review(self):
+    def test_close_with_a_lone_leg_routes_to_the_lone_leg_policy(self):
         L, Sh = self.plan["legs"][0]["occ"], self.plan["legs"][1]["occ"]
         self.br.pos = {Sh: -2}                                                        # long leg already gone
         out = self.r.close_position(self.pos, "test", 2.5, {}, ct(11, 0))
-        self.assertEqual(out["action"], "legs_unmatched")
-        self.assertEqual(self.br.orders, [])                                          # shared policy: hold, never leg out
-        self.assertEqual(self.br.pos.get(Sh), -2); self.assertFalse(self.br.pos.get(L))
-        self.assertTrue(any(e.get("ev") == "EXIT_HELD_LEGS_UNMATCHED" for e in read_log(self.r)))
-        n = len(self.r.st["wake_sigs"])
-        self.r.close_position(self.pos, "test", 2.5, {}, ct(11, 1))
-        self.assertEqual(len(self.r.st["wake_sigs"]), n)                              # flagged once
+        self.assertEqual(out["action"], "covered")                                    # no mleg close is ever sent for a lone leg
+        self.assertTrue(all(o["body"].get("order_class") != "mleg" for o in self.br.orders))
 
     def test_neither_leg_held_sends_nothing(self):
         self.br.pos = {}
@@ -741,6 +736,187 @@ class TestSharedModules(unittest.TestCase):
             D.V.open_payload(plan, 2, 3.0, q, "C1", "C1-in")
         b = D.V.open_payload(plan, 1, 3.0, q, "C1", "C1-in")
         self.assertEqual(b["qty"], "1"); self.assertEqual(b["limit_price"], "3.00")
+
+
+
+class LimitRefusingBroker(FakeBroker):
+    """Fake broker that leaves the first N single-leg limit orders unfilled (marketable-limit retry tests)."""
+    refuse = 0
+
+    def request(self, method, path, params=None, body=None):
+        if method == "POST" and path == "/v2/orders" and (body or {}).get("type") == "limit" and (body or {}).get("order_class") != "mleg":
+            self.n += 1
+            o = {"id": f"fake-{self.n}", "status": "canceled" if self.refuse > 0 else None, "filled_qty": "0", "body": dict(body)}
+            if self.refuse > 0:
+                self.refuse -= 1
+                self.orders.append(o)
+                return o
+            self.n -= 1
+        return super().request(method, path, params=params, body=body)
+
+
+class TestLoneLegs(unittest.TestCase):
+    """CIO policy (Dec 15): lone SHORT -> buy back now, reduce-only, mid +10%, up to 3 tries, wake once; lone LONG -> no order,
+    single-leg position under the ticket's exits, wake once; a missing leg is never re-opened."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.r, self.br, self.d = make_runner(self.tmp.name)
+        self.br = LimitRefusingBroker(self.d, lambda: self.r._clock["now"])
+        self.r.req = self.br.request
+        self.r.start(ct(8, 30)); self.r.now = ct(11, 0); self.r._clock["now"] = ct(11, 0)
+        self.plan = FB.build_vertical("SPY", S.next_trading_day(DAY), "C", 705, 710)
+        self.L, self.Sh = self.plan["legs"][0]["occ"], self.plan["legs"][1]["occ"]
+        self.pos = {"cid": "X-1", "strategy": "x", "label": "Test setup", "symbol": "SPY", "direction": "long", "plan": self.plan, "qty": 2,
+                    "entry_net": 2.0, "worst_case": 400.0, "filled_ct": ct(10, 55).isoformat(), "filled_ts": ct(10, 55).timestamp(),
+                    "invalidate": None, "target": None, "dte0": False, "be_armed": False,
+                    "mae_mfe": {"entry": 2.0, "low": 2.0, "high": 2.0}, "exit_attempts": 0, "entry_leg_mids": {self.L: 3.0, self.Sh: 1.0}}
+        self.r.st["positions"].append(self.pos)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _reset(self):
+        self.tearDown(); self.setUp()
+
+    def opens_of(self, occ):
+        return [o for o in self.br.orders if o["body"].get("symbol") == occ and o["body"].get("side") == "buy"]
+
+    def test_lone_short_bought_back_reduce_only_at_mid_plus_10pct_then_woken_once(self):
+        self.br.pos = {self.Sh: -2}
+        mid = self.d.quotes([self.Sh], ct(11, 0))[self.Sh]["mid"]
+        self.r.lone_leg_check(ct(11, 0), None)
+        self.assertEqual(len(self.br.orders), 1)
+        b = self.br.orders[0]["body"]
+        self.assertEqual((b["symbol"], b["side"], b["type"], b["qty"], b["position_intent"]), (self.Sh, "buy", "limit", "2", "buy_to_close"))
+        self.assertAlmostEqual(float(b["limit_price"]), round(mid * 1.10, 2), places=2)
+        self.assertFalse(self.br.pos.get(self.Sh)); self.assertFalse(self.br.pos.get(self.L))
+        self.assertEqual(self.r.st["positions"], [])
+        self.assertEqual(len(self.r._wakes), 1)
+        self.r.lone_leg_check(ct(11, 1), None)
+        self.assertEqual(len(self.r._wakes), 1); self.assertEqual(len(self.br.orders), 1)
+
+    def test_lone_short_quantity_never_exceeds_what_is_held(self):
+        self.br.pos = {self.Sh: -1}                                                   # position says 2, broker holds 1
+        self.r.lone_leg_check(ct(11, 0), None)
+        self.assertEqual(self.br.orders[0]["body"]["qty"], "1")
+        self.assertFalse(self.br.pos.get(self.Sh))
+
+    def test_lone_short_retries_up_to_three_times(self):
+        self.br.pos = {self.Sh: -2}; self.br.refuse = 2
+        self.r.lone_leg_check(ct(11, 0), None)
+        self.assertEqual(len(self.br.orders), 3)                                      # two unfilled, third fills
+        self.assertFalse(self.br.pos.get(self.Sh)); self.assertEqual(self.r.st["positions"], [])
+        self.assertEqual(len(self.r._wakes), 1)
+
+    def test_lone_short_all_three_tries_fail_keeps_trying_next_loop_and_wakes_once(self):
+        self.br.pos = {self.Sh: -2}; self.br.refuse = 3
+        self.r.lone_leg_check(ct(11, 0), None)
+        self.assertEqual(len(self.br.orders), 3)
+        self.assertEqual(self.br.pos.get(self.Sh), -2); self.assertEqual(len(self.r.st["positions"]), 1)
+        self.assertEqual(len(self.r._wakes), 1)
+        self.r.lone_leg_check(ct(11, 1), None)                                        # next loop: never left uncovered
+        self.assertEqual(len(self.br.orders), 4)
+        self.assertFalse(self.br.pos.get(self.Sh)); self.assertEqual(len(self.r._wakes), 1)
+
+    def test_lone_short_blocked_by_kill_flag_sends_nothing_and_wakes_once(self):
+        import _reduce_only as RO
+        RO.set_kill("test", "test", root=self.r.root)
+        self.br.pos = {self.Sh: -2}
+        for m in range(3):
+            step(self.r, ct(11, m))
+        self.assertEqual(self.br.orders, [])
+        self.assertEqual(len(self.r._wakes), 1)
+
+    def test_lone_long_sends_no_order_and_becomes_a_single_leg_position(self):
+        self.br.pos = {self.L: 2}
+        self.r.lone_leg_check(ct(11, 0), None)
+        self.assertEqual(self.br.orders, [])
+        p = self.r.st["positions"][0]
+        self.assertEqual(p["plan"]["structure"], "single"); self.assertEqual([l["occ"] for l in p["plan"]["legs"]], [self.L])
+        self.assertEqual(p["qty"], 2); self.assertEqual(p["entry_net"], 3.0)          # stop basis = the leg's own entry price
+        self.assertEqual(len(self.r._wakes), 1)
+        self.r.lone_leg_check(ct(11, 1), None); step(self.r, ct(11, 2))
+        self.assertEqual(len(self.r._wakes), 1)
+
+    def test_lone_long_keeps_the_catastrophe_stop(self):
+        self.br.pos = {self.L: 2}
+        self.r.lone_leg_check(ct(11, 0), None)
+        self.d.quote_override[self.L] = 1.0                                           # 1.00 <= 40% of the 3.00 basis
+        self.r.manage_exits(ct(11, 5), {}, None)
+        self.assertEqual(len(self.br.orders), 1)
+        b = self.br.orders[0]["body"]; self.assertEqual((b["symbol"], b["side"]), (self.L, "sell"))
+        self.assertEqual(self.r.st["positions"], [])
+
+    def test_lone_long_exits_in_by_1449_and_hard_flat_1455(self):
+        for hh, mm, why in ((14, 49, "2:49"), (14, 55, "2:55")):
+            self._reset()
+            self.br.pos = {self.L: 2}
+            self.r.lone_leg_check(ct(11, 0), None)
+            self.r.manage_exits(ct(hh, mm), {}, None)
+            self.assertEqual(len(self.br.orders), 1, why)
+            self.assertEqual(self.br.orders[0]["body"]["side"], "sell")
+            self.assertFalse(self.br.pos.get(self.L)); self.assertEqual(self.r.st["positions"], [])
+            self.assertIn(why, self.r.st["closed"][-1]["exit_reason"])
+
+    def test_lone_long_before_1449_is_not_flattened_early(self):
+        self.br.pos = {self.L: 2}
+        self.r.lone_leg_check(ct(11, 0), None)
+        self.d.quote_override[self.L] = 3.5                                           # above the basis, below +50%: no exit rule fires
+        self.r.manage_exits(ct(14, 40), {}, None)
+        self.assertEqual(self.br.orders, [])
+
+    def test_never_reopens_a_missing_leg(self):
+        for held, lone in (({self.Sh: -2}, "short"), ({self.L: 2}, "long")):
+            self._reset()
+            self.br.pos = dict(held)
+            for m in range(6):
+                self.r.lone_leg_check(ct(11, m), None); self.r.manage_exits(ct(11, m), {}, None)
+            missing = self.L if lone == "short" else self.Sh
+            self.assertFalse(self.br.pos.get(missing), lone)
+            self.assertEqual([o for o in self.br.orders if o["body"].get("symbol") == missing], [], lone)
+            if lone == "short":                                                        # the only order is the buy-to-close of the short
+                self.assertTrue(all(o["body"]["position_intent"] == "buy_to_close" for o in self.br.orders))
+
+    def test_both_legs_held_is_not_a_lone_leg(self):
+        self.br.pos = {self.L: 2, self.Sh: -2}
+        self.r.lone_leg_check(ct(11, 0), None)
+        self.assertEqual(self.br.orders, []); self.assertEqual(self.r._wakes, [])
+        self.assertEqual(self.r.st["positions"][0]["plan"]["structure"], "vertical")
+
+
+class TestEngineOrderGuard(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.root = Path(self.tmp.name)
+        self._env = os.environ.pop("HORSEY_ENGINE_TICKET_ORDERS", None)
+
+    def tearDown(self):
+        os.environ.pop("HORSEY_ENGINE_TICKET_ORDERS", None)
+        if self._env is not None:
+            os.environ["HORSEY_ENGINE_TICKET_ORDERS"] = self._env
+        self.tmp.cleanup()
+
+    def test_starts_when_engine_orders_are_off_by_default(self):
+        self.assertIsNone(D.engine_order_guard(self.root))
+
+    def test_refuses_when_env_flag_is_on(self):
+        os.environ["HORSEY_ENGINE_TICKET_ORDERS"] = "1"
+        msg = D.engine_order_guard(self.root)
+        self.assertIn("Not starting", msg); self.assertIn("only order path", msg)
+
+    def test_refuses_when_switch_file_is_present(self):
+        f = self.root / "pod" / "runner_control" / "ENGINE_TICKET_ORDERS_ON"
+        f.parent.mkdir(parents=True); f.write_text("on")
+        self.assertIn("Not starting", D.engine_order_guard(self.root))
+
+    def test_wrapper_and_run_refuse_before_starting_anything(self):
+        import run_daily_paper as W
+        os.environ["HORSEY_ENGINE_TICKET_ORDERS"] = "1"
+        import io, contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = W.main(["--background"])
+        self.assertEqual(rc, 3); self.assertIn("Not starting", buf.getvalue())
 
 
 class TestWrapper(unittest.TestCase):

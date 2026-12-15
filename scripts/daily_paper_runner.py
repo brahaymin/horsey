@@ -61,6 +61,8 @@ PER_TICKET_CAP = 550.0
 PAIR_CAP = 825.0
 MAX_ENTRIES = 5                  # same daily cap as runner4
 COMPOSITE_EVENT = 0.89
+LONE_SHORT_RETRIES = 3              # lone SHORT leg: buy back at mid +10%, up to 3 tries per loop (CIO decision, Dec 15)
+LONE_SHORT_PAD = 0.10
 CATA_RATIO = 0.40                # stop policy v2: exit when net value <= 40% of the entry debit (-60%), judged on mid
 TRAIL_TRIGGER = 1.50             # once value >= +50%, the stop moves to breakeven
 NO_PROGRESS_MIN = 75
@@ -1220,7 +1222,8 @@ class DailyPaperRunner:
                "mae_mfe": {"entry": fill_px, "low": fill_px, "high": fill_px}, "flags": cand.get("flags", []),
                "evidence_bar": {k: evidence["bar"].get(k) for k in ("t", "o", "h", "l", "c")},
                "trigger": cand.get("trigger"), "source": cand["source"], "armed_ct": cand.get("armed_ct"),
-               "armed_by": cand.get("armed_by"), "exit_attempts": 0}
+               "armed_by": cand.get("armed_by"), "exit_attempts": 0,
+               "entry_leg_mids": {l["occ"]: (q.get(l["occ"]) or {}).get("mid") for l in plan["legs"]}}
         self.st["positions"].append(pos)
         self._log_fill("entry", pos, q, fill_px, fq, now)
         self.log("ENTRY_FILLED", cid=cid, symbol=cand["symbol"], plan=plan_label(plan), qty=fq, net=fill_px,
@@ -1346,12 +1349,8 @@ class DailyPaperRunner:
                     self.log("EXIT_SKIPPED_NOT_HELD", cid=pos["cid"], note="broker holds neither leg; closed outside the runner")
                     self._book_exit(pos, value if value is not None else 0.0, reason + " (closed outside the runner)", now, external=True)
                     return {"action": "not_held"}
-                # shared policy (scripts/_verticals.plan_close): legs not both open -> send nothing, flag for review
-                if not pos.get("legs_unmatched_flagged"):
-                    pos["legs_unmatched_flagged"] = True
-                    self.log("EXIT_HELD_LEGS_UNMATCHED", cid=pos["cid"], reason=cp.get("reason"))
-                    self.maybe_wake(now, "exit held for review", [], ["spread legs no longer matched at the broker: " + str(pos.get("label") or pos["symbol"])], [])
-                return {"action": "legs_unmatched"}
+                # legs not both open: lone-leg policy (short -> buy back now; long -> keep as a single-leg position)
+                return self._lone_leg(pos, live, q, now, killed=False)
             qty = int(cp["qty"])
             body = cp["payload"]
         else:
@@ -1429,6 +1428,128 @@ class DailyPaperRunner:
         with open(self.track_path, "a") as f:
             f.write(json.dumps(row, default=str) + "\n")
 
+
+    # ------------------------------------------------------------ lone legs (CIO policy, Dec 15)
+    def wake_once(self, now: datetime, key: str, label: str, note: str) -> Optional[dict]:
+        sig = "once:" + key
+        if sig in self.st["wake_sigs"]:
+            return None
+        self.st["wake_sigs"].append(sig)
+        payload = {"event": "paper_runner_wake", "is_ceo_decision": False, "session": self.session.isoformat(),
+                   "ct": now.isoformat(timespec="seconds"), "checkpoint": label, "regime_flip": [], "armed": [], "note": note}
+        res = self.wake_fn(payload) or {}
+        self.log("CIO_WAKE", result=res.get("status"), reason=label)
+        return res
+
+    @staticmethod
+    def _held(live: Dict[str, float], leg: dict) -> float:
+        v = float(live.get(leg["occ"], 0.0) or 0.0)
+        return max(v, 0.0) if leg["side"] == "buy" else max(-v, 0.0)
+
+    def lone_leg_check(self, now: datetime, killed: Optional[dict]) -> None:
+        """Every loop: a spread whose broker position has only ONE leg is handled at once (short: buy back; long: keep)."""
+        vs = [p for p in self.st["positions"] if p["plan"]["structure"] == "vertical"]
+        if not vs:
+            return
+        try:
+            live = RO.read_positions(self.req)
+        except RO.BrokerReadError:
+            return
+        for pos in vs:
+            lo, sh = pos["plan"]["legs"][0], pos["plan"]["legs"][1]
+            if (self._held(live, lo) > 0) != (self._held(live, sh) > 0):
+                self._lone_leg(pos, live, {}, now, killed=bool(killed))
+
+    def _lone_leg(self, pos: dict, live: Dict[str, float], q: Dict[str, dict], now: datetime, killed: bool) -> dict:
+        plan = pos["plan"]
+        lo, sh = plan["legs"][0], plan["legs"][1]
+        try:                                                    # confirm on a fresh read: one lagging row is not a lone leg
+            self.sleep(2)
+            live = RO.read_positions(self.req)
+            pend = RO.read_open_orders(self.req, lo["occ"]) + RO.read_open_orders(self.req, sh["occ"])
+        except RO.BrokerReadError as e:
+            self.log("LONE_LEG_CHECK_BROKER_READ_FAILED", cid=pos["cid"], err=str(e)[:160])
+            return {"action": "broker_read_failed"}
+        hl, hs = self._held(live, lo), self._held(live, sh)
+        if (hl > 0) == (hs > 0):
+            return {"action": "not_lone"}
+        if pend:
+            self.log("LONE_LEG_WORKING_ORDER", cid=pos["cid"], n=len(pend))
+            return {"action": "pending"}
+        label = pos.get("label") or pos["symbol"]
+        if hs > 0:
+            return self._lone_short(pos, sh, lo, hs, now, killed or bool(RO.is_killed([self.run_dir], root=self.root)), label)
+        return self._lone_long(pos, lo, hl, now, label)
+
+    def _leg_mid(self, occ: str, now: datetime) -> Optional[float]:
+        try:
+            v = (self.data.quotes([occ], now) or {}).get(occ)
+        except Exception:
+            v = None
+        return None if not v or v.get("mid") is None else float(v["mid"])
+
+    def _lone_short(self, pos: dict, sh: dict, lo: dict, held: float, now: datetime, killed: bool, label: str) -> dict:
+        """Lone SHORT: never leave it uncovered. Buy it back reduce-only (never more than held) with a marketable limit at
+        mid +10%, up to 3 tries; the kill flag still blocks every order. Never re-opens the missing long leg."""
+        key = pos["cid"]
+        if killed:
+            if not pos.get("lone_kill_logged"):
+                pos["lone_kill_logged"] = True
+                self.log("LONE_SHORT_HELD_KILL_FLAG", cid=pos["cid"])
+                self.wake_once(now, key, "uncovered short leg", f"{label}: only the short leg is open at the broker and the kill flag blocks the buy-back. Needs you.")
+            return {"action": "killed"}
+        intended = min(held, float(pos["qty"]))
+        for attempt in range(1, LONE_SHORT_RETRIES + 1):
+            mid = self._leg_mid(sh["occ"], now)
+            if mid is None or mid <= 0:
+                self.log("LONE_SHORT_NO_QUOTE", cid=pos["cid"], attempt=attempt)
+                continue
+            lim = max(round(mid * (1.0 + LONE_SHORT_PAD), 2), 0.01)
+            r = RO.guarded_exit(self.req, sh["occ"], intended, exit_side="buy", log=self.log, tag=pos["cid"],
+                                run_dirs=[self.run_dir], root=self.root, sleep=self.sleep,
+                                build_order=lambda qq, o=sh["occ"], lm=lim: {"symbol": o, "qty": str(int(qq)), "side": "buy", "type": "limit",
+                                                                              "limit_price": f"{lm:.2f}", "time_in_force": "day",
+                                                                              "position_intent": "buy_to_close"})
+            act = r.get("action")
+            if act == "killed":
+                return {"action": "killed"}
+            if act == "not_long":
+                self.log("LONE_SHORT_ALREADY_FLAT", cid=pos["cid"])
+                self._book_exit(pos, 0.0, "lone short leg no longer held (closed outside the runner)", now, external=True)
+                return {"action": "not_held"}
+            if act != "sent":
+                self.log("LONE_SHORT_BUYBACK_NOT_SENT", cid=pos["cid"], attempt=attempt, action=act)
+                continue
+            o = self._wait_fill(r.get("order") or {})
+            if o.get("status") == "filled":
+                fill = float(o.get("filled_avg_price") or lim)
+                long_mid = self._leg_mid(lo["occ"], now) or 0.0
+                self.log("LONE_SHORT_COVERED", cid=pos["cid"], attempt=attempt, price=fill, qty=int(float(o.get("filled_qty") or intended)))
+                self._book_exit(pos, long_mid - fill, "lone short leg bought back (the long leg had already closed outside the runner; P&L approximate)",
+                                now, external=True)
+                self.wake_once(now, key, "lone short leg covered", f"{label}: the long leg was gone; the short leg was bought back reduce-only (attempt {attempt}). Review the P&L.")
+                return {"action": "covered", "attempt": attempt}
+            try:
+                self.req("DELETE", f"/v2/orders/{o.get('id')}")
+            except Exception:
+                pass
+            self.log("LONE_SHORT_BUYBACK_UNFILLED", cid=pos["cid"], attempt=attempt, limit=lim)
+        self.log("LONE_SHORT_BUYBACK_FAILED", cid=pos["cid"], tries=LONE_SHORT_RETRIES)
+        self.wake_once(now, key, "uncovered short leg", f"{label}: the short leg could not be bought back after {LONE_SHORT_RETRIES} tries; the runner keeps trying every loop. Needs you.")
+        return {"action": "buyback_failed"}
+
+    def _lone_long(self, pos: dict, lo: dict, held: float, now: datetime, label: str) -> dict:
+        """Lone LONG: no order. It becomes a single-leg position under the ticket's own exits (structure stop, -60%
+        catastrophe stop, 75-minute no-progress, 2:49 PM exits-in, 2:55 PM hard flat). Never re-opens the short leg."""
+        plan = {k: v for k, v in pos["plan"].items() if k not in ("legs", "width")}
+        plan.update(structure="single", legs=[dict(lo)])
+        basis = (pos.get("entry_leg_mids") or {}).get(lo["occ"]) or self._leg_mid(lo["occ"], now) or pos["entry_net"]
+        pos.update(plan=plan, qty=int(min(held, float(pos["qty"]))), entry_net=round(float(basis), 4), lone_leg="long",
+                   mae_mfe={"entry": basis, "low": basis, "high": basis}, be_armed=False)
+        self.log("LONE_LONG_KEPT_AS_SINGLE", cid=pos["cid"], qty=pos["qty"], basis=pos["entry_net"])
+        self.wake_once(now, pos["cid"], "lone long leg", f"{label}: the short leg is gone; the long leg stays open as a single-leg position under the ticket's exits (stop basis is the leg's entry price). No new order was sent.")
+        return {"action": "lone_long_kept"}
+
     # ------------------------------------------------------------ reconciliation
     def reconcile(self) -> dict:
         sq: Dict[str, float] = {}
@@ -1450,6 +1571,7 @@ class DailyPaperRunner:
             self.log("KILL_FLAG_CLEARED")
             self.st["kill_seen"] = False
         self.reconcile()
+        self.lone_leg_check(now, killed)
         new_bars: Dict[str, List[dict]] = {}
         for sym in SYMBOLS:
             b5 = self._bars5(sym, now)
@@ -1545,6 +1667,15 @@ class DailyPaperRunner:
 
 
 # ---------------------------------------------------------------- live session
+def engine_order_guard(root: Optional[Path] = None) -> Optional[str]:
+    """One order path: refuse to start while the engine tick may still place paper ticket orders. Returns a plain message or None."""
+    import _engine_flag as EF
+    if EF.enabled(root or ROOT):
+        return ("Not starting: the engine tick is still allowed to place paper ticket orders (" + EF.how(root or ROOT) +
+                "). Turn that off first so the daily runner is the only order path.")
+    return None
+
+
 def run_live(args) -> int:
     import fcntl
     now = datetime.now(CT)
@@ -1555,6 +1686,10 @@ def run_live(args) -> int:
     if hm(now) >= (15, 0):
         print("after the close: nothing to do")
         return 0
+    msg = engine_order_guard()
+    if msg:
+        print(msg)
+        return 3
     lock = open("/tmp/horsey_daily_paper_runner.lock", "a")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

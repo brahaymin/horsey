@@ -64,6 +64,12 @@ def main(argv=None) -> int:
         for k, v in status().items():
             print(f"{k}: {v}")
         return 0
+    sys.path.insert(0, str(HERE))
+    import daily_paper_runner as _D
+    msg = _D.engine_order_guard(ROOT)
+    if msg:
+        print(msg)
+        return 3
     if lock_held():
         print("daily paper runner already running: not starting a second one")
         return 0
