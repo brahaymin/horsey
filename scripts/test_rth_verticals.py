@@ -54,6 +54,23 @@ class VerticalGates(F._FW):
         return rth.arm_time_gates(pe_, t, rth.parse_ticket_rules(t), meta or {}, bars, at(10, 0), {"events": []}, False,
                                   F.latest_walls(756, 761, f"{F.DAY_S}T09:50:00-0600"), cfg or cfg_on())
 
+    # ---- data fails CLOSED (CIO, Dec 15): a missing price / stop distance voids the entry, it never skips the gates
+    def test_missing_spot_voids_the_vertical_instead_of_skipping_the_price_gates(self):
+        t = VERT(); rules = rth.parse_ticket_rules(t)
+        f, why, plain = rth.reprice_vertical_ticket(_Q, {**t, "staged_entry": 2.0, "staged_stop": 1.0, "staged_target1": 3.5}, rules, None, at(10, 0), cfg_on())
+        self.assertIsNone(f); self.assertIn("underlying price unavailable", why)
+
+    def test_missing_chart_stop_voids_the_vertical_instead_of_skipping_the_premium_stop_gate(self):
+        t = VERT(); rules = rth.parse_ticket_rules(t)
+        t = {**t, "staged_entry": 2.0, "staged_stop": 1.0, "staged_target1": 3.5, "underlying_stop": None, "underlying_target": 766.0}
+        orig = rth.underlying_working_stop
+        rth.underlying_working_stop = lambda *a, **k: None
+        try:
+            f, why, plain = rth.reprice_vertical_ticket(_Q, t, rules, 761.5, at(10, 0), cfg_on())
+        finally:
+            rth.underlying_working_stop = orig
+        self.assertIsNone(f); self.assertIn("underlying stop distance unknown", why)
+
     def test_engine_default_is_on(self):
         rth.ENGINE_DEFAULTS["paper_vertical_default"] = True
         try:

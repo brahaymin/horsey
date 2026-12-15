@@ -154,6 +154,17 @@ def test_run_entry_gates_combined():
     assert not r and r["gates"]["expected_move"]["code"] == "EM_TOO_FAR"
 
 
+def test_missing_price_inputs_fail_closed():
+    """Data fails CLOSED (CIO, Dec 15): unknown expected move / premium stop / composite refuse, never pass."""
+    assert g.expected_move_gate(None, None, True)["code"] == "EM_UNKNOWN"
+    assert g.expected_move_gate(1.0, 0, True)["code"] == "EM_UNKNOWN"
+    assert g.premium_stop_gate(None, None)["code"] == "STOP_UNKNOWN"
+    assert g.structure_gate(CALL_1DTE, None, True, now_ct=at("10:00"))["code"] == "SINGLE_NO_COMPOSITE"
+    r = g.run_entry_gates(VERT, at("10:00"), require_price_gates=True)          # inputs omitted -> refused, not skipped
+    assert not r and r["gates"]["expected_move"]["code"] == "EM_UNKNOWN" and r["gates"]["premium_stop"]["code"] == "STOP_UNKNOWN"
+    assert g.run_entry_gates(VERT, at("10:00"))                                   # legacy call without the flag is unchanged
+
+
 if __name__ == "__main__":
     fns = [f for k, f in sorted(globals().items()) if k.startswith("test_")]
     for f in fns:

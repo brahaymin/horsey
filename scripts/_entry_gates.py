@@ -328,8 +328,10 @@ def one_expression_per_view(open_tickets: Iterable[dict], new: dict) -> Result:
 
 def run_entry_gates(ticket: dict, now_ct: Any, *, composite: Any = None, trend_confirmed: bool = False,
                     open_tickets: Iterable[dict] = (), breakeven_move: Any = None, remaining_em: Any = None,
-                    premium_stop_underlying_move: Any = None, underlying_stop_distance: Any = None) -> Result:
-    """All entry gates in order; ok only if every applicable gate passes. Price gates run when their inputs are given."""
+                    premium_stop_underlying_move: Any = None, underlying_stop_distance: Any = None,
+                    require_price_gates: bool = False) -> Result:
+    """All entry gates in order; ok only if every applicable gate passes. Price gates run when their inputs are given;
+    with require_price_gates=True a missing input FAILS CLOSED (the gate runs with None and refuses) instead of being skipped."""
     now = _ct(now_ct)
     exp = ticket_expiry(ticket)
     zero = exp == now.date() if exp else False
@@ -337,9 +339,9 @@ def run_entry_gates(ticket: dict, now_ct: Any, *, composite: Any = None, trend_c
               ("time", time_gate(now, zero)),
               ("fomc", fomc_blackout(now)),
               ("view", one_expression_per_view(open_tickets, ticket))]
-    if breakeven_move is not None or remaining_em is not None:
+    if require_price_gates or breakeven_move is not None or remaining_em is not None:
         checks.append(("expected_move", expected_move_gate(breakeven_move, remaining_em, trend_confirmed)))
-    if premium_stop_underlying_move is not None or underlying_stop_distance is not None:
+    if require_price_gates or premium_stop_underlying_move is not None or underlying_stop_distance is not None:
         checks.append(("premium_stop", premium_stop_gate(premium_stop_underlying_move, underlying_stop_distance)))
     me = month_end_half(now)
     failed = [(n, r) for n, r in checks if not r]

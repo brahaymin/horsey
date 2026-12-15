@@ -1938,23 +1938,25 @@ def reprice_vertical_ticket(pe, t: dict, rules: dict, spot: Optional[float], now
     if not (0 < stop < entry < tgt):
         return None, "repriced stop/target collapse onto the entry", "Voided: spread too cheap or too rich to manage"
     trend = t.get("trend_confirmed") is True
-    if spot is not None:
-        other = vx.occ_symbol(t.get("symbol"), spec["expiry"], "P" if d == "bull_call" else "C", kl)
-        oq, owhy = option_live_quote(pe, other)
-        omid = (oq["bid"] + oq["ask"]) / 2 if (oq and oq["ask"] >= oq["bid"] > 0) else None
-        em = eg.em_from_straddle(lmid + omid) if omid else None
-        g = eg.expected_move_gate(vx.breakeven_move(spec, spot), em, trend)
-        if not g:
-            return None, "Expected move: " + g["reason"], "Voided: breakeven too far for the expected move"
-        stp_u = underlying_working_stop(t, rules, spot)
-        if stp_u is not None:
-            fl = _fl()
-            T = fl.years_to_expiry(now, spec["expiry"])
-            iv = fl.implied_vol(lmid, spot, kl, T, d == "bull_call")
-            mv = eg.vertical_stop_underlying_move(spec, spot, stop, (iv or 0) * 100, T) if iv else None
-            pg = eg.premium_stop_gate(mv, abs(spot - stp_u))
-            if not pg:
-                return None, "Premium stop: " + pg["reason"], "Voided: premium stop too tight versus the chart stop"
+    if spot is None:        # FAIL CLOSED (CIO, Dec 15): no underlying price -> the expected-move and premium-stop gates cannot run
+        return None, "underlying price unavailable: expected-move and premium-stop gates cannot run", "Voided: price unavailable"
+    other = vx.occ_symbol(t.get("symbol"), spec["expiry"], "P" if d == "bull_call" else "C", kl)
+    oq, owhy = option_live_quote(pe, other)
+    omid = (oq["bid"] + oq["ask"]) / 2 if (oq and oq["ask"] >= oq["bid"] > 0) else None
+    em = eg.em_from_straddle(lmid + omid) if omid else None
+    g = eg.expected_move_gate(vx.breakeven_move(spec, spot), em, trend)
+    if not g:
+        return None, "Expected move: " + g["reason"], "Voided: breakeven too far for the expected move"
+    stp_u = underlying_working_stop(t, rules, spot)
+    if stp_u is None:   # FAIL CLOSED: no chart-stop distance -> the premium-stop gate cannot run
+        return None, "Premium stop: underlying stop distance unknown; entry refused.", "Voided: chart stop unknown"
+    fl = _fl()
+    T = fl.years_to_expiry(now, spec["expiry"])
+    iv = fl.implied_vol(lmid, spot, kl, T, d == "bull_call")
+    mv = eg.vertical_stop_underlying_move(spec, spot, stop, (iv or 0) * 100, T) if iv else None
+    pg = eg.premium_stop_gate(mv, abs(spot - stp_u))
+    if not pg:
+        return None, "Premium stop: " + pg["reason"], "Voided: premium stop too tight versus the chart stop"
     spec_out = {k: spec[k] for k in ("structure", "direction", "underlying", "expiry", "right", "legs", "long", "short",
                                      "width", "net_debit", "natural_debit", "breakeven", "ticket_id") if k in spec}
     return ({"entry": entry, "stop": stop, "target1": tgt, "target2": None, "vertical_spec": spec_out,
