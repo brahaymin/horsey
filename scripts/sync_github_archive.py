@@ -547,7 +547,130 @@ def write_daily_tracker(hist_dir, rows):
     _atomic_write(os.path.join(hist_dir, "daily_tracker.csv"), buf.getvalue())
 
 
-def upsert_daily_tracker(snap, run_tag, ts_rows, hist_dir, stamp_ct):
+# ----------------------------------------------------------------------------------------------
+# Official-close timing (Dec 15 2026): a post-close run that lands seconds after the 15:00 CT bell can
+# capture an unsettled daily bar / delayed quote. The tracker close is only treated as official from
+# 15:15 CT on the session day (or any later CT date). Before then the post-close step waits until
+# 15:15 CT and then re-pulls the Yahoo daily bar close (the monitor's own free daily source).
+OFFICIAL_CLOSE_READY_CT = (15, 15)
+OFFICIAL_CLOSE_MAX_WAIT_S = 20 * 60
+
+
+def parse_stamp_ct(stamp):
+    """Parse an archive stamp such as 2026-12-15T15:00:55-0600 into an America/Chicago datetime (None if unparseable)."""
+    if not isinstance(stamp, str):
+        return None
+    s = stamp.strip()
+    for fmt in (None, "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M%z", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"):
+        try:
+            d = datetime.fromisoformat(s) if fmt is None else datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=CT)
+        return d.astimezone(CT)
+    return None
+
+
+def official_close_ready_at(day):
+    d = datetime.strptime(day, "%Y-%m-%d")
+    return datetime(d.year, d.month, d.day, *OFFICIAL_CLOSE_READY_CT, tzinfo=CT)
+
+
+def official_close_settled(now_ct, day):
+    """True when now_ct is at/after 15:15 America/Chicago on the session day, or on a later CT date."""
+    if now_ct is None or not day:
+        return False
+    if now_ct.tzinfo is None:
+        now_ct = now_ct.replace(tzinfo=CT)
+    return now_ct.astimezone(CT) >= official_close_ready_at(day)
+
+
+def seconds_until_official_close(now_ct, day):
+    if now_ct.tzinfo is None:
+        now_ct = now_ct.replace(tzinfo=CT)
+    return max(0.0, (official_close_ready_at(day) - now_ct.astimezone(CT)).total_seconds())
+
+
+def wait_until_official_close(day, now_fn=None, sleep_fn=None, max_wait_s=OFFICIAL_CLOSE_MAX_WAIT_S):
+    """Sleep until 15:15 CT on the session day when called earlier that day. Returns seconds waited.
+    Never waits longer than max_wait_s; a failure only returns 0 so the archive flow continues."""
+    import time
+    now_fn = now_fn or (lambda: datetime.now(CT))
+    sleep_fn = sleep_fn or time.sleep
+    try:
+        secs = seconds_until_official_close(now_fn(), day)
+        if secs <= 0 or secs > max_wait_s:
+            return 0.0
+        sleep_fn(secs + 1.0)
+        return secs + 1.0
+    except Exception as e:
+        print("official close wait skipped:", e)
+        return 0.0
+
+
+def fetch_spy_daily_close(day):
+    """Re-pull the SPY daily bar close for `day` from Yahoo Finance (via yfinance). Float or None."""
+    try:
+        import math
+        import yfinance as yf
+        h = yf.Ticker("SPY").history(period="10d", interval="1d", auto_adjust=False, timeout=20)
+        if h is None or h.empty:
+            return None
+        for idx, close in zip(h.index, h["Close"]):
+            if idx.date().isoformat() == day:
+                v = float(close)
+                return round(v, 4) if math.isfinite(v) and v > 0 else None
+    except Exception as e:
+        print("official close re-pull failed:", e)
+    return None
+
+
+SPY_DAILY_CLOSE_FETCHER = fetch_spy_daily_close
+
+
+def resolve_post_close(day, snap_close, now_ct, fetcher=None):
+    """Decide the tracker close for a post-close run.
+    Returns (close, status, source): status is 'official' when now_ct is at/after 15:15 CT and the
+    re-pulled daily close (or, if the re-pull fails, the snapshot close) is used; 'provisional' when
+    captured before 15:15 CT."""
+    if not official_close_settled(now_ct, day):
+        return snap_close, "provisional", "snapshot_before_1515_ct"
+    fetcher = fetcher or SPY_DAILY_CLOSE_FETCHER
+    official = None
+    try:
+        official = fetcher(day) if fetcher else None
+    except Exception as e:
+        print("official close re-pull failed:", e)
+    if isinstance(official, (int, float)) and not isinstance(official, bool):
+        return float(official), "official", "yahoo_daily_bar_repull"
+    return snap_close, "official", "snapshot_after_1515_ct"
+
+
+def reconcile_provisional_closes(rows, now_ct, stamp_ct, fetcher=None, skip_day=None):
+    """Overwrite provisional closes of earlier sessions (and today's once 15:15 CT has passed) with the
+    re-pulled official daily close. Mutates rows; returns the list of corrected dates."""
+    fixed = []
+    fetcher = fetcher or SPY_DAILY_CLOSE_FETCHER
+    for d in sorted(rows):
+        r = rows[d]
+        if d == skip_day or r.get("close_status") != "provisional":
+            continue
+        if not official_close_settled(now_ct, d):
+            continue
+        try:
+            official = fetcher(d) if fetcher else None
+        except Exception as e:
+            print("official close re-pull failed:", e)
+            official = None
+        if isinstance(official, (int, float)) and not isinstance(official, bool):
+            rows[d] = _tracker_round(dict(r, close=float(official), close_status="official",
+                                          close_source="yahoo_daily_bar_repull", close_confirmed_ct=stamp_ct))
+            fixed.append(d)
+    return fixed
+
+
+def upsert_daily_tracker(snap, run_tag, ts_rows, hist_dir, stamp_ct, now_ct=None, fetch_close=None):
     """Returns the upserted row (or None when this run does not touch the tracker)."""
     g = snap.get("gamma_tracker") or {}
     new = g.get("tracker_row") if isinstance(g, dict) else None
@@ -571,14 +694,34 @@ def upsert_daily_tracker(snap, run_tag, ts_rows, hist_dir, stamp_ct):
         ps = spy.get("completed_session") or spy.get("session")
         pc = spy.get("regular_close", spy.get("close"))
         if ps and ps != day and ps in rows and isinstance(pc, (int, float)):
-            rows[ps] = _tracker_round(dict(rows[ps], close=pc, close_confirmed_ct=stamp_ct))
+            confirmed = dict(rows[ps], close=pc, close_confirmed_ct=stamp_ct)
+            if confirmed.get("close_status") == "provisional" and official_close_settled(now_ct or parse_stamp_ct(stamp_ct), ps):                confirmed.update(close_status="official", close_source="pre_open_completed_close")
+            rows[ps] = _tracker_round(confirmed)
     else:
         spy = snap.get("spy") or {}
-        if spy.get("session") == day and spy.get("status") == "ok":
-            cur["close"] = spy.get("regular_close", spy.get("close"))
+        snap_close = spy.get("regular_close", spy.get("close")) if (spy.get("session") == day and spy.get("status") == "ok") else None
+        when = now_ct or parse_stamp_ct(stamp_ct)
+        if when is None:
+            # Unknown capture time: keep the legacy snapshot behaviour.
+            if snap_close is not None:
+                cur["close"] = snap_close
+        else:
+            close, status, source = resolve_post_close(day, snap_close, when, fetch_close)
+            if isinstance(close, (int, float)):
+                cur["close"] = close
+            cur["close_status"] = status
+            cur["close_source"] = source
+            if status == "provisional":
+                cur["close_provisional_ct"] = stamp_ct
+                cur.pop("close_confirmed_ct", None)
+            else:
+                cur["close_confirmed_ct"] = stamp_ct
         cur["notes"] = tracker_day_notes(ts_rows, day)
         cur["finalized_ct"] = stamp_ct
     rows[day] = _tracker_round(cur)
+    if run_tag != "post-close" or (now_ct or parse_stamp_ct(stamp_ct)) is not None:
+        reconcile_provisional_closes(rows, now_ct or parse_stamp_ct(stamp_ct), stamp_ct, fetch_close,
+                                     skip_day=day if run_tag == "post-close" else None)
     write_daily_tracker(hist_dir, rows)
     return rows[day]
 
@@ -772,7 +915,12 @@ def _main_unlocked():
 
     # Daily Gamma Tracker upsert + morning charts (both fail-safe; local/gitignored outputs only)
     try:
-        trow = upsert_daily_tracker(snap, run_tag, existing, os.path.join(REPO_DIR, "history"), ts_ct)
+        if run_tag == "post-close" and (snap.get("gamma_tracker") or {}).get("is_nyse_session") is not False:
+            waited = wait_until_official_close(date_str)
+            if waited:
+                print("daily tracker: waited", int(waited), "s for the official close (15:15 CT)")
+        trow = upsert_daily_tracker(snap, run_tag, existing, os.path.join(REPO_DIR, "history"), ts_ct,
+                                    now_ct=datetime.now(CT))
         print("daily tracker:", "upserted " + trow["date"] if trow else "unchanged")
     except Exception as e:
         print("daily tracker skipped:", e)

@@ -208,9 +208,10 @@ class TrackerHistory(unittest.TestCase):
     def setUp(self):
         self.td = tempfile.TemporaryDirectory(); self.hist = os.path.join(self.td.name, "history")
         self._repo = sync.REPO_DIR; sync.REPO_DIR = self.td.name  # temp files go next to the target, never the live repo
+        self._fetcher = sync.SPY_DAILY_CLOSE_FETCHER; sync.SPY_DAILY_CLOSE_FETCHER = lambda day: None  # never hit the network
 
     def tearDown(self):
-        sync.REPO_DIR = self._repo; self.td.cleanup()
+        sync.REPO_DIR = self._repo; sync.SPY_DAILY_CLOSE_FETCHER = self._fetcher; self.td.cleanup()
 
     def snap(self, **row):
         base = {c: None for c in sync.TRACKER_COLUMNS}; base.update(date="2026-11-12", net_gex_45d=-1.23456e9, poc=759.251, pc_vol=0.87739)
@@ -401,6 +402,81 @@ class VaultBundling(unittest.TestCase):
             self.assertIn("history/daily_tracker.jsonl", files)
             self.assertIn("pod/gamma_charts/latest_images.json", files)
             self.assertNotIn("pod/gamma_charts/2026-11-12_outlook.png", files)  # raw PNGs stay local
+
+
+class OfficialCloseTiming(TrackerHistory):
+    """Post-close official-close timing/overwrite (Dec 15 2026). All times pinned to America/Chicago."""
+
+    def ct(self, h, m, s=0, day=15):
+        return dt.datetime(2026, 12, day, h, m, s, tzinfo=CT)
+
+    def post_snap(self, close=688.69, day="2026-12-15"):
+        s = self.snap(date=day); s["gamma_tracker"]["tracker_date"] = day
+        s["spy"] = {"session": day, "status": "ok", "close": close}
+        return s
+
+    def test_settled_boundary_chicago(self):
+        self.assertFalse(sync.official_close_settled(self.ct(15, 0, 55), "2026-12-15"))
+        self.assertFalse(sync.official_close_settled(self.ct(15, 14, 59), "2026-12-15"))
+        self.assertTrue(sync.official_close_settled(self.ct(15, 15), "2026-12-15"))
+        self.assertTrue(sync.official_close_settled(self.ct(8, 10, day=16), "2026-12-15"))
+        # 21:00:55 UTC is 15:00:55 CT: judged in Chicago time, not UTC
+        utc = dt.datetime(2026, 12, 15, 21, 0, 55, tzinfo=dt.timezone.utc)
+        self.assertFalse(sync.official_close_settled(utc, "2026-12-15"))
+        self.assertEqual(sync.parse_stamp_ct("2026-12-15T15:00:55-0600"), self.ct(15, 0, 55))
+        self.assertEqual(sync.parse_stamp_ct("2026-12-15T15:17"), self.ct(15, 17))
+        self.assertIsNone(sync.parse_stamp_ct("x"))
+
+    def test_wait_until_1515_ct(self):
+        slept = []
+        w = sync.wait_until_official_close("2026-12-15", now_fn=lambda: self.ct(15, 0, 55), sleep_fn=slept.append)
+        self.assertEqual(len(slept), 1); self.assertAlmostEqual(slept[0], 14 * 60 + 5 + 1); self.assertAlmostEqual(w, slept[0])
+        slept.clear()
+        self.assertEqual(sync.wait_until_official_close("2026-12-15", now_fn=lambda: self.ct(15, 16), sleep_fn=slept.append), 0)
+        self.assertEqual(sync.wait_until_official_close("2026-12-15", now_fn=lambda: self.ct(8, 10), sleep_fn=slept.append), 0)  # too far ahead
+        self.assertEqual(slept, [])
+
+    def test_early_postclose_is_provisional_then_repull_overwrites(self):
+        calls = []
+        def fetch(day):
+            calls.append(day); return 690.12
+        r = sync.upsert_daily_tracker(self.post_snap(), "post-close", [], self.hist, "2026-12-15T15:00:55-0600",
+                                      now_ct=self.ct(15, 0, 55), fetch_close=fetch)
+        self.assertEqual(r["close"], 688.69); self.assertEqual(r["close_status"], "provisional"); self.assertEqual(calls, [])
+        # still before 15:15 CT: stays provisional
+        sync.reconcile_provisional_closes(rows := sync.load_daily_tracker(self.hist), self.ct(15, 10), "x", fetch)
+        self.assertEqual(rows["2026-12-15"]["close_status"], "provisional"); self.assertEqual(calls, [])
+        # a later sync at/after 15:15 CT (here next pre-open) re-pulls and overwrites
+        nxt = self.snap(date="2026-12-16"); nxt["gamma_tracker"]["tracker_date"] = "2026-12-16"
+        sync.upsert_daily_tracker(nxt, "pre-open", [], self.hist, "2026-12-16T08:10:00-0600", now_ct=self.ct(8, 10, day=16), fetch_close=fetch)
+        rows = sync.load_daily_tracker(self.hist)
+        self.assertEqual(rows["2026-12-15"]["close"], 690.12); self.assertEqual(rows["2026-12-15"]["close_status"], "official")
+        self.assertEqual(calls, ["2026-12-15"])
+
+    def test_postclose_after_1515_uses_repulled_daily_close(self):
+        r = sync.upsert_daily_tracker(self.post_snap(), "post-close", [], self.hist, "2026-12-15T15:00:55-0600",
+                                      now_ct=self.ct(15, 15, 1), fetch_close=lambda d: 690.12)
+        self.assertEqual(r["close"], 690.12); self.assertEqual(r["close_status"], "official")
+        self.assertEqual(r["close_source"], "yahoo_daily_bar_repull"); self.assertEqual(r["notes"], "no net GEX sign change across archived runs" if r["notes"] else r["notes"])
+
+    def test_repull_failure_keeps_snapshot_close(self):
+        def boom(day):
+            raise RuntimeError("offline")
+        r = sync.upsert_daily_tracker(self.post_snap(), "post-close", [], self.hist, "2026-12-15T15:20:00-0600",
+                                      now_ct=self.ct(15, 20), fetch_close=boom)
+        self.assertEqual(r["close"], 688.69); self.assertEqual(r["close_status"], "official")
+
+    def test_stamp_after_1515_without_now(self):
+        r = sync.upsert_daily_tracker(self.post_snap(close=761.234, day="2026-11-12"), "post-close", [], self.hist, "2026-11-12T15:17")
+        self.assertEqual(r["close"], 761.23); self.assertEqual(r["close_status"], "official")
+
+    def test_failed_repull_leaves_provisional_for_retry(self):
+        sync.upsert_daily_tracker(self.post_snap(), "post-close", [], self.hist, "2026-12-15T15:00:55-0600", now_ct=self.ct(15, 0, 55))
+        rows = sync.load_daily_tracker(self.hist)
+        self.assertEqual(sync.reconcile_provisional_closes(rows, self.ct(15, 30), "x", lambda d: None), [])
+        self.assertEqual(rows["2026-12-15"]["close_status"], "provisional")
+        self.assertEqual(sync.reconcile_provisional_closes(rows, self.ct(15, 30), "y", lambda d: 690.12), ["2026-12-15"])
+        self.assertEqual(rows["2026-12-15"]["close"], 690.12)
 
 
 if __name__ == "__main__":
