@@ -970,7 +970,33 @@ def _main_unlocked():
     # Persist scripts + git repo into durable agent store, then push.
     # A tar/gzip store-backup failure must not abort the push.
     backup_repo_to_store()
-    push_archive(ok_to_publish)
+    pushed = push_archive(ok_to_publish)
+    if pushed:
+        live_unlock_check_after_push()
+
+
+def live_unlock_check_after_push():
+    """Post-deploy guard (Dec 15 2026): after a push, confirm the LIVE dashboard unlocks with
+    0 console errors (scripts/vault_live_unlock_check.py). Runs detached so the sync is not held
+    for the Pages deploy; the result is appended to the local log below. Never prints secrets."""
+    checker = os.path.join(REPO_DIR, "scripts", "vault_live_unlock_check.py")
+    py = "/workspace/pw_venv/bin/python"
+    if not os.path.exists(checker) or not os.path.exists(py):
+        print("LIVE_UNLOCK_CHECK_SKIPPED: checker or Playwright venv missing")
+        return
+    log_path = "/tmp/horsey_live_unlock_check.log"
+    env = dict(os.environ)
+    env.setdefault("PYTHONPATH", "/workspace/spy_gamma_venv/lib/python3.13/site-packages")
+    try:
+        with open(log_path, "a") as lf:
+            lf.write(f"\n=== live unlock check started {_time.strftime('%Y-%m-%d %H:%M:%S')} for "
+                     + subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=REPO_DIR, capture_output=True, text=True).stdout.strip() + "\n")
+            lf.flush()
+            subprocess.Popen([py, checker], cwd=REPO_DIR, stdout=lf, stderr=subprocess.STDOUT,
+                             env=env, start_new_session=True)
+        print("LIVE_UNLOCK_CHECK_STARTED:", log_path)
+    except Exception as e:
+        print("LIVE_UNLOCK_CHECK_FAILED_TO_START:", e)
 
 
 
