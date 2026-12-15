@@ -41,6 +41,7 @@ TERMINAL_STATUSES = frozenset({
 
 # event names (runner logs and engine event feed)
 EV_SWAP_REFUSED = "TICKET_SWAP_REFUSED"
+MULTI_LEG_STRUCTURES = frozenset({"vertical", "debit_vertical", "bull_call", "bear_put", "spread"})
 EV_SKIPPED_NO_FIT = "TICKET_SKIPPED_NO_FIT"
 EV_PRE_TRIGGER = "ENTRY_REFUSED_PRE_TRIGGER"
 EV_INTRABAR = "ENTRY_REFUSED_INTRABAR_TRIGGER"
@@ -146,6 +147,9 @@ def identity_diff(before: Any, after: Any) -> List[str]:
     for k, v in a.items():
         if k not in b:
             if k in ("underlying", "expiry", "right", "strike"):      # direction / structure are compared only when both sides state them
+                diffs.append(f"{k}: {v} -> (missing)")
+            elif k == "legs" or (k == "structure" and v in MULTI_LEG_STRUCTURES):
+                # a multi-leg ticket (debit vertical) is its own structure: it can never become a single leg (Dec 15 2026)
                 diffs.append(f"{k}: {v} -> (missing)")
             continue
         w = b[k]
