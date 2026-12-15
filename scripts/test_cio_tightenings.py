@@ -5,6 +5,7 @@
  (c) breakeven stop for the remaining contracts after a T1 fill.
 Reuses fixtures from test_option_path.py (RTH_MODULE / POD_ENGINE_MODULE / GOV_MODULE honored).
 """
+import os as _os_ef; _os_ef.environ.setdefault("HORSEY_ENGINE_TICKET_ORDERS", "1")  # these suites exercise the legacy engine order path explicitly (default is OFF)
 import json
 import sys
 import unittest

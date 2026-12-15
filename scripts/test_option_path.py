@@ -5,6 +5,7 @@ fake bars, and a mocked Alpaca client that records calls. No network, no secrets
 Env overrides for pre-install testing: RTH_MODULE, POD_ENGINE_MODULE, GOV_MODULE.
 Run: python3 scripts/test_option_path.py
 """
+import os as _os_ef; _os_ef.environ.setdefault("HORSEY_ENGINE_TICKET_ORDERS", "1")  # these suites exercise the legacy engine order path explicitly (default is OFF)
 import importlib.util
 import json
 import os

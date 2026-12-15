@@ -10,6 +10,7 @@ SYNTHETIC data + mocked paper broker only (no network, no secrets). Covers:
   14:30 cancel / duplicate checks beyond the last 50 orders (exact client_order_id lookup).
 Run: python3 scripts/test_rth_framework_fixes.py   (RTH_MODULE=/path/to/_alpaca_rth.py honoured)
 """
+import os as _os_ef; _os_ef.environ.setdefault("HORSEY_ENGINE_TICKET_ORDERS", "1")  # these suites exercise the legacy engine order path explicitly (default is OFF)
 import json
 import sys
 import unittest

@@ -5,6 +5,7 @@ All bars are SYNTHETIC: generated in-test with no market data, no network, no se
 Ticket dicts are synthetic fixtures that use the same blotter field schema.
 Run:  python3 scripts/test_alpaca_rth_rules.py   (or set RTH_MODULE=/path/to/_alpaca_rth.py)
 """
+import os as _os_ef; _os_ef.environ.setdefault("HORSEY_ENGINE_TICKET_ORDERS", "1")  # these suites exercise the legacy engine order path explicitly (default is OFF)
 import importlib.util
 import os
 import sys

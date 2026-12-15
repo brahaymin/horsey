@@ -62,6 +62,23 @@ def _ro():
 _TI_MOD = None
 
 
+_EF_MOD = None
+
+
+def _eflag():
+    """Engine ticket-order switch (scripts/_engine_flag.py): default OFF; the daily paper runner is the order path."""
+    global _EF_MOD
+    if _EF_MOD is None:
+        import importlib.util
+        _p = Path(__file__).resolve().parent / "_engine_flag.py"
+        spec = importlib.util.spec_from_file_location("_engine_flag", str(_p))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules.setdefault("_engine_flag", mod)
+        spec.loader.exec_module(mod)
+        _EF_MOD = mod
+    return _EF_MOD
+
+
 def _ti():
     """Shared ticket-integrity invariants (scripts/_ticket_integrity.py): no contract swaps, entries only on a completed
     5m close, disarmed/expired is terminal. Loaded from this file's own folder."""
@@ -2210,6 +2227,9 @@ def submit_risk_check(ticket: dict, gm=None) -> Tuple[bool, str]:
 
 def submit_ticket(pe, ticket: dict, reason: str, or_info: dict, events_doc: dict, force_sim: bool) -> Dict[str, Any]:
     tid = ticket["ticket_id"]
+    if not force_sim and not _eflag().enabled():
+        # one order path: paper tickets are traded by the daily paper runner, never by the engine tick
+        return {"mode": "blocked", "submitted": False, "reason": "engine ticket orders are off (the daily paper runner trades paper tickets)", "occ": ""}
     qty = int(ticket.get("quantity") or 2)
     if _is_stock(ticket):
         # Equity bracket path: pod_engine builds the order from the ticket's entry/stop/target1.
@@ -3398,8 +3418,16 @@ def alpaca_rth_tick(pe, force_sim: bool = False, push_if_changed: bool = False,
         changed = True
         result["actions"].extend(notes)
 
+    # One order path: with the engine ticket-order switch off (default) the tick evaluates nothing for entry and places
+    # no paper ticket orders. Display / push / reduce-only management of anything it already holds is unchanged.
+    orders_on = _eflag().enabled()
+    result["engine_ticket_orders"] = bool(orders_on)
+    events_doc["engine_ticket_orders"] = bool(orders_on)
+    if not orders_on:
+        result["actions"].append("engine_ticket_orders_off: paper tickets are traded by the daily paper runner")
+
     # Evaluate armed tickets for entry
-    for ticket in armed:
+    for ticket in (armed if orders_on else []):
         tid = ticket["ticket_id"]
         # Session gate: only fire on session_target day (or today if unset)
         target = ticket.get("session_target")

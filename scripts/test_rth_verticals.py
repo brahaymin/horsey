@@ -2,6 +2,7 @@
 """Engine wiring tests for paper debit verticals in scripts/_alpaca_rth.py (CIO P0 Dec 15 2026).
 Paper tickets default to verticals; single legs need |composite| >= 0.89 + confirmed trend; live context unchanged;
 one mleg open on the paper host; one reduce-only mleg close. Run: python3 scripts/test_rth_verticals.py"""
+import os as _os_ef; _os_ef.environ.setdefault("HORSEY_ENGINE_TICKET_ORDERS", "1")  # these suites exercise the legacy engine order path explicitly (default is OFF)
 import os, sys, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_option_path as T  # noqa: E402  (sets HORSEY_ROOT to a temp dir)

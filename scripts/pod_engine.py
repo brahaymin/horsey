@@ -1546,6 +1546,8 @@ def main(argv=None):
                      help="Dry evaluate triggers; NEVER submit paper/live orders unless real RTH conditions already hold (still never transmits when force-sim)")
     art.add_argument("--push-if-changed", action="store_true",
                      help="Rebuild vault/state.enc.json and git push when execution state changes")
+    art.add_argument("--ticket-orders", action="store_true",
+                     help="Legacy: let this tick place paper ticket orders. Default OFF: the daily paper runner is the only order path")
     art.add_argument("--ensure-watcher", action="store_true",
                      help="Spawn alpaca_rth_watcher.py detached if RTH window and lock free")
 
@@ -1658,6 +1660,8 @@ def main(argv=None):
         rth = importlib.util.module_from_spec(_spec)
         _spec.loader.exec_module(rth)
         pe = sys.modules[__name__]
+        if getattr(a, "ticket_orders", False):
+            os.environ["HORSEY_ENGINE_TICKET_ORDERS"] = "1"
         result = rth.alpaca_rth_tick(
             pe,
             force_sim=bool(getattr(a, "force_sim", False)),

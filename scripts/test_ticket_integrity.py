@@ -8,6 +8,7 @@ completed 5m close is accepted, (4) a disarmed ticket can never enter, including
 second process, (5) a replay of the ITGT-0611-4 scenario, (6) engine tick + submit_ticket wiring, (7) runner4 wiring.
 Run: python3 scripts/test_ticket_integrity.py
 """
+import os as _os_ef; _os_ef.environ.setdefault("HORSEY_ENGINE_TICKET_ORDERS", "1")  # these suites exercise the legacy engine order path explicitly (default is OFF)
 import importlib.util
 import json
 import os
