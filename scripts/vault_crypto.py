@@ -155,6 +155,74 @@ def decrypt_blob(password: str, envelope: dict) -> bytes:
     return plain
 
 
+
+# --- strict JSON (browser JSON.parse compatibility) --------------------------------------
+# Python's json writes and reads bare NaN / Infinity / -Infinity, which a browser's JSON.parse
+# rejects. A single such token in the decrypted state stops the dashboard from unlocking
+# (seen Dec 15, 2026). Builds therefore write non-finite numbers as null, and verify fails on
+# any payload a browser would reject.
+import math as _math
+
+
+def sanitize_nonfinite(val, counter=None):
+    """Return a copy of val with NaN / Infinity / -Infinity (floats) replaced by None."""
+    if isinstance(val, float) and not _math.isfinite(val):
+        if counter is not None:
+            counter[0] += 1
+        return None
+    if isinstance(val, dict):
+        return {k: sanitize_nonfinite(v, counter) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [sanitize_nonfinite(v, counter) for v in val]
+    # numpy scalars etc.: convert non-finite numbers without importing numpy
+    if not isinstance(val, (str, bytes, int, bool)) and val is not None and hasattr(val, "item"):
+        try:
+            item = val.item()
+        except Exception:
+            return val
+        if isinstance(item, float) and not _math.isfinite(item):
+            if counter is not None:
+                counter[0] += 1
+            return None
+    return val
+
+
+def dumps_strict(payload, **kw) -> str:
+    """json.dumps after replacing non-finite numbers with null; never emits NaN/Infinity."""
+    counter = [0]
+    clean = sanitize_nonfinite(payload, counter)
+    if counter[0]:
+        print(f"vault build: wrote {counter[0]} non-finite number(s) as null", file=sys.stderr)
+    return json.dumps(clean, allow_nan=False, **kw)
+
+
+def _reject_constant(name):
+    raise ValueError(f"non-strict JSON constant {name} (browser JSON.parse would reject it)")
+
+
+def loads_strict(text):
+    """json.loads that raises ValueError on NaN / Infinity / -Infinity, like JSON.parse."""
+    return json.loads(text, parse_constant=_reject_constant)
+
+
+def strict_json_problems() -> list:
+    """Decrypted vault payloads (app, state, encrypted .json snapshots) that are not strict JSON."""
+    pw = load_password()
+    problems = []
+    targets = [("vault/app.enc.json", APP_ENC), ("vault/state.enc.json", STATE_ENC)]
+    if SNAP_ENC_DIR.exists():
+        for p in sorted(SNAP_ENC_DIR.rglob("*.json.enc.json")):
+            targets.append((str(p.relative_to(ROOT)).replace(os.sep, "/"), p))
+    for rel, path in targets:
+        if not path.exists():
+            problems.append(f"{rel}: missing")
+            continue
+        try:
+            loads_strict(decrypt_blob(pw, json.loads(path.read_text())).decode("utf-8"))
+        except Exception as e:
+            problems.append(f"{rel}: {e}")
+    return problems
+
 def inline_local_scripts(html: str) -> str:
     """Inline same-origin script src tags so document.write unlock works without network script loads."""
     def repl(m):
@@ -220,6 +288,16 @@ def sync_encrypted_snapshots(password: str, meta: dict) -> dict:
         rel = str(src.relative_to(ROOT)).replace(os.sep, "/")  # snapshots/...
         dest = VAULT_DIR / (rel + ".enc.json")
         raw = src.read_bytes()
+        if src.suffix == ".json":
+            # Strict JSON for the browser: non-finite numbers become null (source file untouched).
+            try:
+                _obj = json.loads(raw)
+                _cnt = [0]
+                _clean = sanitize_nonfinite(_obj, _cnt)
+                if _cnt[0]:
+                    raw = json.dumps(_clean, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            except Exception:
+                pass
         sha = hashlib.sha256(raw).hexdigest()
         if dest.exists():
             try:
@@ -562,7 +640,7 @@ def build_app(password: str, meta: dict) -> dict:
         "html": html,
         "files": {"js/feed-adapter.js": feed},
     }
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    raw = dumps_strict(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     env = encrypt_blob(password, raw, meta)
     APP_ENC.write_text(json.dumps(env, separators=(",", ":")) + "\n")
     return {"path": str(APP_ENC), "plain_bytes": len(raw), "enc_bytes": APP_ENC.stat().st_size}
@@ -576,7 +654,7 @@ def build_state(password: str, meta: dict) -> dict:
         "files": canonical,
         "aliases": aliases,
     }
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    raw = dumps_strict(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     env = encrypt_blob(password, raw, meta)
     STATE_ENC.write_text(json.dumps(env, separators=(",", ":")) + "\n")
     return {
@@ -712,8 +790,17 @@ def cmd_verify(args):
     if not APP_ENC.exists() or not STATE_ENC.exists():
         print("ERROR: encrypted vault missing — run build first", file=sys.stderr)
         return 2
-    app = json.loads(decrypt_blob(pw, json.loads(APP_ENC.read_text())))
-    st = json.loads(decrypt_blob(pw, json.loads(STATE_ENC.read_text())))
+    problems = strict_json_problems()
+    try:
+        app = loads_strict(decrypt_blob(pw, json.loads(APP_ENC.read_text())).decode("utf-8"))
+        st = loads_strict(decrypt_blob(pw, json.loads(STATE_ENC.read_text())).decode("utf-8"))
+    except Exception as e:
+        if not problems:
+            problems = [f"decrypt/parse failed: {e}"]
+        app, st = {}, {}
+    if problems:
+        print(json.dumps({"ok": False, "error": "non-strict JSON in decrypted vault payload", "problems": problems}, indent=2))
+        return 1
     print(json.dumps({
         "ok": True,
         "html_len": len(app.get("html") or ""),
