@@ -451,6 +451,8 @@ def collect_state_files() -> dict:
             if p.suffix not in (".md", ".json", ".jsonl"):
                 continue
             rel = str(p.relative_to(ROOT)).replace(os.sep, "/")
+            if rel.startswith("pod/paper_runs/"):
+                continue  # raw runner folders stay local; the Pod Desk summary (pod_desk_today) carries what the UI shows
             if rel in files or not memo_publishable(rel, approved=approved):
                 continue
             if p.suffix == ".json":
