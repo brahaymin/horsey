@@ -192,14 +192,17 @@ def guarded_exit(request: Callable[..., Any], symbol: str, intended_qty: float, 
                  run_dirs: Iterable[Any] = (),
                  cancel_pending: bool = True,
                  sleep: Callable[[float], None] = time.sleep,
-                 root: Optional[Path] = None) -> dict:
+                 root: Optional[Path] = None,
+                 allow_under_kill: bool = False) -> dict:
     """Place ONE reduce-only closing order, or none. Returns a dict whose "action" is one of:
         sent                 order posted (qty = min(intended, live closable - working exits))
         killed               kill flag set, nothing sent
         not_long             live closable qty <= 0: nothing sent; caller must mark the position closed
         pending_sells        working exit orders already cover the whole live position: nothing sent, caller retries
         broker_read_failed   fail closed: nothing sent, caller retries next loop
-    build_order(qty) must return the full POST /v2/orders body for the capped quantity."""
+    build_order(qty) must return the full POST /v2/orders body for the capped quantity.
+    allow_under_kill is the ONE kill-flag exception (CIO, Dec 15): the buy-to-close of an uncovered SHORT leg. It is only
+    valid for exit_side="buy" (a sell exit can never use it) and the quantity is still capped at what is held short."""
     def _log(ev: str, **kw):
         if log:
             try:
@@ -211,8 +214,14 @@ def guarded_exit(request: Callable[..., Any], symbol: str, intended_qty: float, 
     exit_side = exit_side.lower()
     if exit_side not in ("sell", "buy"):
         raise ValueError("exit_side must be sell or buy")
+    if allow_under_kill and exit_side != "buy":
+        raise ValueError("allow_under_kill is only valid for the buy-to-close of an uncovered short leg")
 
     k = is_killed(run_dirs, root)
+    if k and allow_under_kill:
+        _log("KILL_EXCEPTION_SHORT_COVER", intended=base["intended"], flag=k.get("path"),
+             note="kill flag is set; only the reduce-only buy-back of an uncovered short leg may proceed")
+        k = None
     if k:
         _log("EXIT_SKIPPED_KILLED", intended=base["intended"], flag=k.get("path"))
         return {**base, "action": "killed", "qty": 0}
@@ -266,7 +275,7 @@ def guarded_exit(request: Callable[..., Any], symbol: str, intended_qty: float, 
     if qty < float(intended_qty) - EPS:
         _log("EXIT_QTY_REDUCED", intended=base["intended"], sent_qty=qty, live_qty=_num(live), pending_qty=_num(pend))
 
-    k = is_killed(run_dirs, root)  # last look right before the order leaves
+    k = None if allow_under_kill else is_killed(run_dirs, root)  # last look right before the order leaves
     if k:
         _log("EXIT_SKIPPED_KILLED", intended=base["intended"], flag=k.get("path"))
         return {**base, "action": "killed", "qty": 0}

@@ -37,6 +37,10 @@ SD = {"vwap_z": 1.2942395617004414, "vwap_slope_30m": 0.05906597209784098, "ret_
       "opening_range_state": 0.7645021831578259, "initial_balance_state": 0.6516065929947706,
       "dev_value_area_pos": 0.6787499079884397, "vwap_beyond_2sd": 0.14661607580129885, "rvol_x_trend": 0.40417773685010916}
 ALWAYS_UNAVAILABLE = ("breadth_proxy", "nyse_tick", "cum_delta")
+# BY DESIGN unavailable: these three are NOT inputs to the 8-factor v1.1-C composite (no feed exists for them), so they are
+# listed for display only and never block anything. The 8 factors below are REQUIRED: if one cannot be computed, the
+# composite is a refusal (required_unavailable), never a neutral guess.
+REQUIRED_FACTORS = FACTORS
 BIN = {"SPY": 0.10, "IWM": 0.05}
 OR_END = (9, 0)      # opening range 08:30-09:00 CT
 IB_END = (9, 30)     # initial balance 08:30-09:30 CT
@@ -145,7 +149,7 @@ def compute(symbol: str, bars: List[dict], em: Optional[float], *, rvol_cum: Opt
     unavailable = list(ALWAYS_UNAVAILABLE)
     res: Dict[str, Any] = {"symbol": sym, "version": VERSION, "composite": None, "grade": "UNAVAILABLE", "direction": 0,
                            "display": 0, "factors": {}, "z": {}, "contributions": {}, "unavailable": unavailable,
-                           "indicators": {}}
+                           "required_unavailable": [], "indicators": {}}
     bars = session_bars(bars)
     if not bars or not em or em <= 0:
         res["reason"] = "no session bars yet" if not bars else "implied move unavailable (no prior close / IV)"
@@ -176,8 +180,10 @@ def compute(symbol: str, bars: List[dict], em: Optional[float], *, rvol_cum: Opt
             return 0.0
         return 1.0 if c > hi else (-1.0 if c < lo else 0.0)
 
+    required_unavailable: List[str] = []
     if rvol_cum is None:
         unavailable.append("rvol")
+        required_unavailable.append("rvol_x_trend")
     x = {
         "vwap_z": clip(z, -3, 3),
         "vwap_slope_30m": ((vwap - lag_vwap) / em) if lag_vwap is not None else 0.0,
@@ -190,11 +196,13 @@ def compute(symbol: str, bars: List[dict], em: Optional[float], *, rvol_cum: Opt
     }
     if lag_vwap is None:
         unavailable.append("vwap_slope_30m (under 30 minutes of bars)")
+        required_unavailable.append("vwap_slope_30m")
     zz = {k: clip((x[k] - MEAN[k]) / SD[k], -4, 4) for k in FACTORS}
     comp = sum(zz.values()) / len(FACTORS)
     grade = "TRADE" if abs(comp) >= TRADE_CUT else ("LEAN" if abs(comp) >= LEAN_CUT else "NO_EDGE")
     ema9 = ema(b5, 9); ema21 = ema(b5, 21)
     res.update({
+        "required_unavailable": required_unavailable,
         "composite": round(comp, 4), "grade": grade, "direction": int(sgn(comp)),
         "display": int(round(100 * min(abs(comp) / 1.5, 1))),
         "factors": {k: round(v, 5) for k, v in x.items()}, "z": {k: round(v, 4) for k, v in zz.items()},
@@ -253,3 +261,29 @@ def rvol_from_curve(bars: List[dict], slot_curves: Optional[List[dict]]) -> Opti
     if not avg:
         return None
     return sum(float(b.get("v") or 0) for b in b5) / float(avg)
+
+
+def slot_curves_from_bars(bars: List[dict], before, n_sessions: int = 20, min_bars: int = 70) -> Optional[List[dict]]:
+    """Look-ahead-free time-of-day volume curves from 5-minute bars of the n_sessions COMPLETE sessions strictly before the
+    date 'before' (same feed as the live bars, so the ratio is like-for-like). Half days (fewer than min_bars) are skipped.
+    Returns [{'slot_ct', 'avg_volume', 'avg_cum_volume'}] or None when there are not enough sessions (never guessed)."""
+    by_day: Dict[Any, List[dict]] = {}
+    for b in bars or []:
+        d = bar_start(b).astimezone(CT).date()
+        if d < before:
+            by_day.setdefault(d, []).append(b)
+    days = [d for d in sorted(by_day) if len(session_bars(by_day[d], d)) >= min_bars][-n_sessions:]
+    if len(days) < max(5, n_sessions // 2):
+        return None
+    vol: Dict[str, List[float]] = {}
+    cum: Dict[str, List[float]] = {}
+    for d in days:
+        run = 0.0
+        for b in session_bars(by_day[d], d):
+            slot = bar_start(b).astimezone(CT).strftime("%H:%M")
+            v = float(b.get("v") or 0)
+            run += v
+            vol.setdefault(slot, []).append(v)
+            cum.setdefault(slot, []).append(run)
+    return [{"slot_ct": k, "avg_volume": round(sum(vol[k]) / len(vol[k]), 2), "avg_cum_volume": round(sum(cum[k]) / len(cum[k]), 2),
+             "sessions": len(vol[k])} for k in sorted(vol)]
