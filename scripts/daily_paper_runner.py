@@ -61,6 +61,7 @@ PER_TICKET_CAP = 550.0
 PAIR_CAP = 825.0
 MAX_ENTRIES = 5                  # same daily cap as runner4
 COMPOSITE_EVENT = 0.89
+STALE_BAR_SEC = 20 * 60              # newest completed 5m bar older than this = stale price data -> no arming
 LONE_SHORT_RETRIES = 3              # lone SHORT leg: buy back at mid +10%, up to 3 tries per loop (CIO decision, Dec 15)
 LONE_SHORT_PAD = 0.10
 CATA_RATIO = 0.40                # stop policy v2: exit when net value <= 40% of the entry debit (-60%), judged on mid
@@ -278,6 +279,22 @@ def next_td(d: date, n: int = 1) -> date:
     return out
 
 
+def prev_td(d: date, n: int = 1) -> date:
+    out = d
+    while n > 0:
+        out -= timedelta(days=1)
+        ok = _V.is_trading_day(out) if _V is not None else out.weekday() < 5
+        if ok:
+            n -= 1
+    return out
+
+
+REQUIRED_FACTOR_WORDS = {
+    "rvol_x_trend": "relative volume is unavailable (a required part of the composite; never treated as neutral)",
+    "vwap_slope_30m": "under 30 minutes of bars, so the composite is not ready",
+}
+
+
 def years_to_expiry(now: datetime, expiry: str) -> float:
     if _F is not None:
         return float(_F.years_to_expiry(now, expiry))
@@ -460,12 +477,50 @@ class LiveData:
                 "call_wall_45d": s.get("call_wall_45d"), "put_wall_45d": s.get("put_wall_45d"),
                 "asof_ct": d.isoformat(timespec="seconds"), "source": f"{sym} gamma monitor"}
 
+    cache_dir: Optional[Path] = None
+
     def slot_curves(self, sym: str) -> Optional[List[dict]]:
+        """Time-of-day volume curves from the 20 complete IEX sessions BEFORE today (same feed as today's bars; never from a
+        file that may already contain today). Cached for the day (and on disk, so a restart reuses the same curve).
+        None = unavailable: the composite then refuses (relative volume is a required factor)."""
+        k = ("curve", sym)
+        if k in self._cache:
+            return self._cache[k]
+        f = (self.cache_dir / f"slot_curves_{sym}.json") if self.cache_dir else None
         try:
-            j = json.loads(self._gamma_file(sym).read_text())
-            return (((j.get("intraday_feed") or {}).get("bars_5m") or {}).get("slot_curves")) or None
+            if f and f.exists():
+                j = json.loads(f.read_text())
+                if j.get("session") == self.session.isoformat() and j.get("curves"):
+                    self._cache[k] = j["curves"]
+                    return j["curves"]
         except Exception:
-            return None
+            pass
+        curves = None
+        try:
+            start = (self.session - timedelta(days=45)).isoformat() + "T00:00:00Z"
+            end = at(self.session, 8, 30).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            out, tok = [], None
+            for _ in range(6):
+                p = {"timeframe": "5Min", "feed": "iex", "start": start, "end": end, "limit": 10000}
+                if tok:
+                    p["page_token"] = tok
+                j = self._get(f"/v2/stocks/{sym}/bars", p) or {}
+                out += j.get("bars") or []
+                tok = j.get("next_page_token")
+                if not tok:
+                    break
+            curves = C.slot_curves_from_bars(out, self.session)
+        except Exception:
+            curves = None
+        if curves:
+            self._cache[k] = curves
+            if f:
+                try:
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    f.write_text(json.dumps({"session": self.session.isoformat(), "curves": curves}))
+                except OSError:
+                    pass
+        return curves
 
     def squeeze(self) -> Optional[dict]:
         return self.reg.squeeze(self.session)
@@ -740,8 +795,7 @@ class DailyPaperRunner:
             return {"ok": False, "reasons": [f"{sym} is not in the paper universe"], "flags": []}
         ctx = self.ctx.get(sym) or {}
         comp = ctx.get("comp") or {}
-        if not ctx.get("bars5") or comp.get("composite") is None:
-            R.append(f"{sym} data not ready ({comp.get('reason') or 'no bars'})")
+        R += self._input_refusals(sym, ctx, comp, regime, now)
         dte = int(cand.get("dte") if cand.get("dte") is not None else 1)
         if dte < 0:
             return {"ok": False, "reasons": ["contract already expired"], "flags": [], "terminal": True}
@@ -799,6 +853,39 @@ class DailyPaperRunner:
                 R += self._price_gates(cand, plan, ctx, comp, now)
         return {"ok": not R, "reasons": R, "flags": flags, "qty_cap": qty_cap, "size_factor": factor, "plan": plan,
                 "structure": sg.get("structure")}
+
+    def _input_refusals(self, sym: str, ctx: dict, comp: dict, regime: dict, now: datetime) -> List[str]:
+        """FAIL CLOSED: a missing, stale or look-ahead-refused required input blocks arming (plain reason), it is never
+        treated as neutral. Required: fresh bars, the 8-factor composite (incl. relative volume), SqueezeMetrics prior-day
+        GEX (fresh), VIX / VIX3M, this symbol's own walls (today's), the straddle expected move; option quotes are checked
+        when the contract is priced. By design NOT required (not inputs to the composite): breadth, NYSE TICK, cumulative delta."""
+        out: List[str] = []
+        b5 = ctx.get("bars5") or []
+        if not b5:
+            out.append(f"{sym} price bars are unavailable")
+        else:
+            age = now.timestamp() - (C.bar_start(b5[-1]).timestamp() + 300)
+            if age > STALE_BAR_SEC:
+                out.append(f"{sym} price data is stale (newest 5-minute bar closed {int(age // 60)} minutes ago)")
+        if comp.get("composite") is None:
+            out.append(f"{sym} composite unavailable ({comp.get('reason') or 'no bars'})")
+        for k in comp.get("required_unavailable") or []:
+            out.append(f"{sym} " + REQUIRED_FACTOR_WORDS.get(k, f"required factor {k} is unavailable"))
+        g = regime.get("gamma")
+        if not g:
+            out.append("SqueezeMetrics prior-day gamma is unavailable")
+        else:
+            want = prev_td(self.session).isoformat()
+            if str(g.get("date")) < want:
+                out.append(f"SqueezeMetrics gamma is stale (latest {g.get('date')}, need {want})")
+        if not regime.get("vol_term"):
+            out.append("VIX / VIX3M is unavailable")
+        w = ctx.get("walls") or {}
+        if w.get("call_wall") is None or w.get("put_wall") is None:
+            out.append(f"{sym} gamma walls are unavailable or not today's")
+        if not ctx.get("em"):
+            out.append(f"{sym} expected move is unavailable (no at-the-money straddle quote)")
+        return out
 
     def _plan(self, cand: dict, structure: str, ctx: dict, now: datetime):
         """Fix the exact contract(s) at arming time. Tickets keep their own contract; nothing is ever re-struck later."""
@@ -1490,14 +1577,15 @@ class DailyPaperRunner:
 
     def _lone_short(self, pos: dict, sh: dict, lo: dict, held: float, now: datetime, killed: bool, label: str) -> dict:
         """Lone SHORT: never leave it uncovered. Buy it back reduce-only (never more than held) with a marketable limit at
-        mid +10%, up to 3 tries; the kill flag still blocks every order. Never re-opens the missing long leg."""
+        mid +10%, up to 3 tries. This is the ONE order allowed while the kill flag is set (CIO, Dec 15): it only closes the
+        uncovered short leg, never opens, never touches a long, a spread exit or an entry. Never re-opens the long leg."""
         key = pos["cid"]
-        if killed:
-            if not pos.get("lone_kill_logged"):
-                pos["lone_kill_logged"] = True
-                self.log("LONE_SHORT_HELD_KILL_FLAG", cid=pos["cid"])
-                self.wake_once(now, key, "uncovered short leg", f"{label}: only the short leg is open at the broker and the kill flag blocks the buy-back. Needs you.")
-            return {"action": "killed"}
+        if killed and not pos.get("kill_exception_logged"):
+            pos["kill_exception_logged"] = True
+            self.log("KILL_EXCEPTION_SHORT_COVER", cid=pos["cid"], contract=sh["occ"],
+                     note="kill flag is set; buying back ONLY the uncovered short leg, reduce-only")
+            self.wake_once(now, key + ":kill_exception", "kill-flag exception: short cover",
+                           f"{label}: the kill flag is set and only the short leg is open at the broker; buying it back reduce-only (the one permitted order under the kill flag).")
         intended = min(held, float(pos["qty"]))
         for attempt in range(1, LONE_SHORT_RETRIES + 1):
             mid = self._leg_mid(sh["occ"], now)
@@ -1506,13 +1594,11 @@ class DailyPaperRunner:
                 continue
             lim = max(round(mid * (1.0 + LONE_SHORT_PAD), 2), 0.01)
             r = RO.guarded_exit(self.req, sh["occ"], intended, exit_side="buy", log=self.log, tag=pos["cid"],
-                                run_dirs=[self.run_dir], root=self.root, sleep=self.sleep,
+                                run_dirs=[self.run_dir], root=self.root, sleep=self.sleep, allow_under_kill=True,
                                 build_order=lambda qq, o=sh["occ"], lm=lim: {"symbol": o, "qty": str(int(qq)), "side": "buy", "type": "limit",
                                                                               "limit_price": f"{lm:.2f}", "time_in_force": "day",
                                                                               "position_intent": "buy_to_close"})
             act = r.get("action")
-            if act == "killed":
-                return {"action": "killed"}
             if act == "not_long":
                 self.log("LONE_SHORT_ALREADY_FLAT", cid=pos["cid"])
                 self._book_exit(pos, 0.0, "lone short leg no longer held (closed outside the runner)", now, external=True)
@@ -1698,6 +1784,7 @@ def run_live(args) -> int:
         return 0
     run_dir = ROOT / "pod" / "paper_runs" / session.isoformat()
     data = LiveData(session)
+    data.cache_dir = run_dir
     if getattr(args, "no_tickets", False):
         # strategy modules only: Tactician tickets stay with the RTH engine (one execution path per ticket)
         data.tickets = lambda *a, **k: []

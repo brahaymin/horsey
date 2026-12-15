@@ -38,10 +38,12 @@ class FakeData:
     the underlying so spreads have positive value. Records which symbols were asked for (routing test)."""
 
     def __init__(self, path=None, iwm_path=None, walls=None, gex=-1e8, vol=(20.0, 21.0), tickets=None, quotes_ok=True,
-                 iwm_ok=True):
+                 iwm_ok=True, rvol_ok=True, gex_date="2026-12-15"):
         self.path = path or (lambda i: 700.0 + 0.04 * i)
         self.iwm_path = iwm_path or (lambda i: 265.0 + 0.01 * i)
-        self._walls = walls or {}
+        self._walls = walls if walls is not None else {"SPY": {"call_wall": 780.0, "put_wall": 620.0},
+                                                       "IWM": {"call_wall": 300.0, "put_wall": 230.0}}
+        self.rvol_ok = rvol_ok; self.gex_date = gex_date
         self.gex = gex; self.vol = vol; self._tickets = tickets or []; self.quotes_ok = quotes_ok; self.iwm_ok = iwm_ok
         self.asked = []
         self.quote_override = {}
@@ -87,10 +89,18 @@ class FakeData:
         return self._walls.get(sym)
 
     def slot_curves(self, sym):
-        return None
+        if not self.rvol_ok:
+            return None
+        cum, out = 0.0, []                                  # curve equal to the synthetic volume: relative volume = 1.0
+        for j in range(78):
+            for i in range(5 * j, 5 * j + 5):
+                cum += 1000 + 10 * i
+            t = ct(8, 30, 0) + timedelta(minutes=5 * j)
+            out.append({"slot_ct": t.strftime("%H:%M"), "avg_volume": 1.0, "avg_cum_volume": cum})
+        return out
 
     def squeeze(self):
-        return None if self.gex is None else {"sign": "positive" if self.gex >= 0 else "negative", "gex": self.gex, "date": "2026-12-15"}
+        return None if self.gex is None else {"sign": "positive" if self.gex >= 0 else "negative", "gex": self.gex, "date": self.gex_date}
 
     def vol_term(self, now):
         return RI.vol_term(*self.vol) if self.vol else None
@@ -521,7 +531,7 @@ class TestRouting(unittest.TestCase):
             res = r.evaluate({"cid": "I-1", "source": "strategy", "strategy": "x", "label": "x", "symbol": "IWM", "direction": "long",
                               "right": "C", "dte": 1, "structure": "vertical", "trigger": {"op": ">", "level": 265.5, "kind": "close"}},
                              {"gamma": {"sign": "negative"}, "vol_term": None}, ct(10, 0))
-            self.assertFalse(res["ok"]); self.assertTrue(any("IWM data not ready" in x for x in res["reasons"]))
+            self.assertFalse(res["ok"]); self.assertTrue(any("IWM price bars are unavailable" in x for x in res["reasons"]))
             self.assertIn("IWM", d.asked); self.assertIn("SPY", d.asked)
 
     def test_strategy_candidates_use_only_their_symbol(self):
@@ -819,14 +829,101 @@ class TestLoneLegs(unittest.TestCase):
         self.assertEqual(len(self.br.orders), 4)
         self.assertFalse(self.br.pos.get(self.Sh)); self.assertEqual(len(self.r._wakes), 1)
 
-    def test_lone_short_blocked_by_kill_flag_sends_nothing_and_wakes_once(self):
+    # ---- KILL exception (CIO, Dec 15): ONLY the lone-short buy-back may go while the kill flag is set
+    def _events(self):
+        return [json.loads(l)["ev"] for l in Path(self.r.log_path).read_text().splitlines()]
+
+    def test_kill_exception_short_cover_goes_through_logged_and_wakes_cio(self):
         import _reduce_only as RO
         RO.set_kill("test", "test", root=self.r.root)
         self.br.pos = {self.Sh: -2}
+        mid = self.d.quotes([self.Sh], ct(11, 0))[self.Sh]["mid"]
         for m in range(3):
             step(self.r, ct(11, m))
+        self.assertEqual(len(self.br.orders), 1, "exactly one order: the short cover")
+        b = self.br.orders[0]["body"]
+        self.assertEqual((b["symbol"], b["side"], b["type"], b["qty"], b["position_intent"]), (self.Sh, "buy", "limit", "2", "buy_to_close"))
+        self.assertAlmostEqual(float(b["limit_price"]), round(mid * 1.10, 2), places=2)      # same mid +10% logic
+        self.assertFalse(self.br.pos.get(self.Sh))
+        ev = self._events()
+        self.assertIn("KILL_EXCEPTION_SHORT_COVER", ev)
+        self.assertTrue(any("kill-flag exception" in json.dumps(w, default=str) for w in self.r._wakes), "CIO is woken")
+
+    def test_kill_exception_retries_three_times_under_kill(self):
+        import _reduce_only as RO
+        RO.set_kill("test", "test", root=self.r.root)
+        self.br.pos = {self.Sh: -2}; self.br.refuse = 2
+        step(self.r, ct(11, 0))
+        self.assertEqual(len(self.br.orders), 3)
+        self.assertFalse(self.br.pos.get(self.Sh))
+
+    def test_kill_exception_quantity_never_exceeds_what_is_held(self):
+        import _reduce_only as RO
+        RO.set_kill("test", "test", root=self.r.root)
+        self.br.pos = {self.Sh: -1}                                                   # position says 2, broker holds 1 short
+        step(self.r, ct(11, 0))
+        self.assertEqual([o["body"]["qty"] for o in self.br.orders], ["1"])
+        self.assertFalse(self.br.pos.get(self.Sh))
+        self._reset()
+        RO.set_kill("test", "test", root=self.r.root)
+        self.br.pos = {self.L: 2}                                                     # no short held: nothing to cover, nothing sent
+        step(self.r, ct(11, 0))
         self.assertEqual(self.br.orders, [])
-        self.assertEqual(len(self.r._wakes), 1)
+
+    def test_kill_still_blocks_lone_long_exit_spread_exit_and_entry(self):
+        import _reduce_only as RO
+        RO.set_kill("test", "test", root=self.r.root)
+        # lone long: converted to a single-leg position (no order), its exit is held
+        self.br.pos = {self.L: 2}
+        step(self.r, ct(11, 0))
+        self.assertEqual(self.r.st["positions"][0]["plan"]["structure"], "single")
+        step(self.r, ct(14, 56))                                                      # hard-flat time: still no order under kill
+        self.assertEqual(self.br.orders, [])
+        self.assertIn("EXIT_HELD_KILL_FLAG", self._events())
+        # a normal spread exit is held too
+        self._reset()
+        RO.set_kill("test", "test", root=self.r.root)
+        self.br.pos = {self.L: 2, self.Sh: -2}
+        step(self.r, ct(14, 56))
+        self.assertEqual(self.br.orders, [], "spread exit blocked under kill")
+        self.assertEqual(len(self.r.st["positions"]), 1)
+
+    def test_kill_blocks_a_fresh_entry_while_the_short_cover_still_goes(self):
+        import _reduce_only as RO
+
+        def armed_iwm():
+            self.r.st["armed"].clear()
+            c = armed_cand(self.r, sym="IWM", cid="TEST-IWM-LONG", now=ct(11, 0))
+            self.r.st["armed"][c["cid"]] = c
+            return c
+        self.br.pos = {self.Sh: -2}
+        armed_iwm()
+        for m in range(1, 12):
+            step(self.r, ct(11, m))
+        entries_free = [o for o in self.br.orders if o["body"].get("order_class") == "mleg"]
+        self._reset()
+        RO.set_kill("test", "test", root=self.r.root)
+        self.br.pos = {self.Sh: -2}
+        armed_iwm()
+        for m in range(1, 12):
+            step(self.r, ct(11, m))
+        mlegs = [o for o in self.br.orders if o["body"].get("order_class") == "mleg"]
+        self.assertEqual(mlegs, [], "no entry under kill")
+        self.assertEqual([o["body"]["position_intent"] for o in self.br.orders], ["buy_to_close"])
+        self.assertTrue(entries_free, "control: the same armed entry DOES go when the kill flag is not set")
+
+    def test_kill_exception_cannot_be_used_by_a_sell_or_without_the_flag_path(self):
+        import _reduce_only as RO
+        RO.set_kill("test", "test", root=self.r.root)
+        with self.assertRaises(ValueError):
+            RO.guarded_exit(self.br.request, self.L, 1, exit_side="sell", allow_under_kill=True,
+                            build_order=lambda q: {"symbol": self.L, "qty": str(int(q)), "side": "sell", "type": "market", "time_in_force": "day"},
+                            root=self.r.root)
+        self.br.pos = {self.L: 2}
+        r = RO.guarded_exit(self.br.request, self.L, 1, exit_side="sell",
+                            build_order=lambda q: {"symbol": self.L, "qty": str(int(q)), "side": "sell", "type": "market", "time_in_force": "day"},
+                            root=self.r.root)
+        self.assertEqual(r["action"], "killed"); self.assertEqual(self.br.orders, [])
 
     def test_lone_long_sends_no_order_and_becomes_a_single_leg_position(self):
         self.br.pos = {self.L: 2}
@@ -917,6 +1014,130 @@ class TestEngineOrderGuard(unittest.TestCase):
         with contextlib.redirect_stdout(buf):
             rc = W.main(["--background"])
         self.assertEqual(rc, 3); self.assertIn("Not starting", buf.getvalue())
+
+
+class TestFailClosed(unittest.TestCase):
+    """Data fails CLOSED (CIO, Dec 15): a missing, stale or look-ahead-refused required input blocks arming with a plain
+    reason; it is never scored neutral. By design NOT required: breadth, NYSE TICK, cumulative delta (not composite inputs)."""
+
+    def _eval(self, data=None, reg=None, at=ct(10, 0), sym="SPY", mutate=None):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        r, br, d = make_runner(tmp.name, data=data)
+        r.start(ct(8, 30))
+        r.now = at
+        for s in D.SYMBOLS:
+            r.ctx[s] = r._context(s, at, full=True)
+        if mutate:
+            mutate(r)
+        base = {"cid": "FC-1", "source": "strategy", "strategy": "opening_range_break", "label": "t", "symbol": sym,
+                "direction": "long", "right": "C", "dte": 1, "structure": "vertical",
+                "trigger": {"op": ">", "level": 702.0 if sym == "SPY" else 262.0, "kind": "close"},
+                "invalidate": {"op": "<", "level": 690.0 if sym == "SPY" else 250.0}, "target": None}
+        reg = reg if reg is not None else {"gamma": {"sign": "negative", "date": "2026-12-15"}, "vol_term": RI.vol_term(20, 21)}
+        return r.evaluate(base, reg, at), r
+
+    def test_control_everything_present_arms_and_breadth_does_not_block(self):
+        res, r = self._eval()
+        self.assertTrue(res["ok"], res["reasons"])
+        comp = r.ctx["SPY"]["comp"]
+        self.assertEqual(comp["required_unavailable"], [])
+        for k in ("breadth_proxy", "nyse_tick", "cum_delta"):                        # unavailable by design, listed, non-blocking
+            self.assertTrue(any(u.startswith(k) for u in comp["unavailable"]), k)
+
+    def test_rvol_unavailable_is_a_refusal_not_neutral(self):
+        res, r = self._eval(data=FakeData(rvol_ok=False))
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("relative volume is unavailable" in x for x in res["reasons"]), res["reasons"])
+        self.assertEqual(r.ctx["SPY"]["comp"]["required_unavailable"], ["rvol_x_trend"])
+        res, _ = self._eval(data=FakeData(rvol_ok=False), sym="IWM")
+        self.assertFalse(res["ok"])
+
+    def test_composite_missing_is_a_refusal(self):
+        res, _ = self._eval(data=FakeData(iwm_ok=False), sym="IWM")
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("IWM price bars are unavailable" in x for x in res["reasons"]))
+        self.assertTrue(any("IWM composite unavailable" in x for x in res["reasons"]))
+
+    def test_under_thirty_minutes_of_bars_is_a_refusal(self):
+        res, _ = self._eval(at=ct(8, 58))
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("composite" in x or "30 minutes" in x for x in res["reasons"]), res["reasons"])
+
+    def test_stale_bars_are_a_refusal(self):
+        def stale(r):
+            r.now = ct(10, 40)
+        res, _ = self._eval(at=ct(10, 0), mutate=None)
+        self.assertTrue(res["ok"])
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        r, br, d = make_runner(tmp.name)
+        r.start(ct(8, 30)); r.now = ct(10, 0)
+        r.ctx["SPY"] = r._context("SPY", ct(10, 0), full=True)
+        out = r._input_refusals("SPY", r.ctx["SPY"], r.ctx["SPY"]["comp"], {"gamma": {"date": "2026-12-15"}, "vol_term": {"x": 1}}, ct(10, 40))
+        self.assertTrue(any("price data is stale" in x for x in out), out)
+
+    def test_gex_missing_or_stale_is_a_refusal(self):
+        res, _ = self._eval(reg={"gamma": None, "vol_term": RI.vol_term(20, 21)})
+        self.assertTrue(any("SqueezeMetrics prior-day gamma is unavailable" in x for x in res["reasons"]), res["reasons"])
+        res, _ = self._eval(reg={"gamma": {"sign": "negative", "date": "2026-12-11"}, "vol_term": RI.vol_term(20, 21)})
+        self.assertTrue(any("SqueezeMetrics gamma is stale" in x for x in res["reasons"]), res["reasons"])
+        self.assertFalse(res["ok"])
+
+    def test_vix_term_structure_missing_is_a_refusal(self):
+        res, _ = self._eval(reg={"gamma": {"sign": "negative", "date": "2026-12-15"}, "vol_term": None})
+        self.assertFalse(res["ok"]); self.assertTrue(any("VIX / VIX3M is unavailable" in x for x in res["reasons"]))
+
+    def test_walls_missing_or_one_sided_is_a_refusal_per_symbol(self):
+        res, _ = self._eval(data=FakeData(walls={}))
+        self.assertTrue(any("SPY gamma walls are unavailable" in x for x in res["reasons"]), res["reasons"])
+        res, _ = self._eval(data=FakeData(walls={"SPY": {"call_wall": 780.0, "put_wall": None}, "IWM": {"call_wall": 300.0, "put_wall": 230.0}}))
+        self.assertFalse(res["ok"])
+        res, _ = self._eval(data=FakeData(walls={"SPY": {"call_wall": 780.0, "put_wall": 620.0}}), sym="IWM")
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("IWM gamma walls are unavailable" in x for x in res["reasons"]))
+
+    def test_expected_move_missing_is_a_refusal(self):
+        def no_em(r):
+            r.ctx["SPY"]["em"] = None
+        res, _ = self._eval(mutate=no_em)
+        self.assertFalse(res["ok"]); self.assertTrue(any("expected move is unavailable" in x for x in res["reasons"]), res["reasons"])
+
+    def test_option_quotes_missing_is_a_refusal(self):
+        res, _ = self._eval(data=FakeData(quotes_ok=False))
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["reasons"])
+
+    def test_look_ahead_curve_is_refused_by_the_curve_builder(self):
+        bars = []
+        for k in range(25):                                            # 25 full sessions before DAY + the session itself
+            day = DAY - timedelta(days=30 - k)
+            if day.weekday() >= 5:
+                continue
+            for j in range(78):
+                t0 = datetime(day.year, day.month, day.day, 8, 30, tzinfo=CT) + timedelta(minutes=5 * j)
+                bars.append({"t": t0.astimezone(timezone.utc).isoformat(), "o": 1, "h": 1, "l": 1, "c": 1, "v": 100, "tf": 5})
+        for j in range(78):                                            # the session itself (must never be used)
+            t0 = datetime(DAY.year, DAY.month, DAY.day, 8, 30, tzinfo=CT) + timedelta(minutes=5 * j)
+            bars.append({"t": t0.astimezone(timezone.utc).isoformat(), "o": 1, "h": 1, "l": 1, "c": 1, "v": 99999, "tf": 5})
+        cur = C.slot_curves_from_bars(bars, DAY)
+        self.assertEqual(cur[0]["avg_volume"], 100.0)                  # the 99999 bars were excluded
+        self.assertEqual(cur[-1]["avg_cum_volume"], 7800.0)
+        self.assertLessEqual(cur[0]["sessions"], 20)
+        self.assertIsNone(C.slot_curves_from_bars([b for b in bars if C.bar_start(b).astimezone(CT).date() > DAY - timedelta(days=7)], DAY),
+                          "too few prior sessions: unavailable, never guessed")
+        self.assertIsNone(C.slot_curves_from_bars([], DAY))
+
+    def test_replay_and_live_never_read_a_curve_file_that_includes_the_session(self):
+        for f in ("daily_paper_replay.py", "daily_paper_runner.py"):
+            src = (HERE / f).read_text()
+            self.assertNotIn("engine_feed.json", src.split("def slot_curves")[1].split("def ")[0] if "def slot_curves" in src else "")
+
+    def test_replay_iwm_without_walls_is_refused_and_spy_uses_dated_snapshot_walls(self):
+        rd = DR.ReplayData.__new__(DR.ReplayData)
+        rd._walls = {"SPY": [(ct(8, 5, day=date(2026, 12, 11)), {"call_wall": 710.0, "put_wall": 700.0})], "IWM": []}
+        self.assertIsNone(rd.walls("SPY", ct(8, 0, day=date(2026, 12, 11))), "no walls before the first snapshot existed")
+        self.assertEqual(rd.walls("SPY", ct(9, 40, day=date(2026, 12, 11)))["call_wall"], 710.0)
+        self.assertIsNone(rd.walls("IWM", ct(9, 40, day=date(2026, 12, 11))))
+
 
 
 class TestWrapper(unittest.TestCase):

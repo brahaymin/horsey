@@ -99,6 +99,7 @@ class ReplayData:
         self._opt: Dict[str, List[dict]] = {}
         self._tickets = S.load_tickets(str(root), session)
         self._walls = self._ticket_walls()
+        self._add_snapshot_walls()
         self._sqz = None; self._hist: Dict[str, Dict[date, float]] = {}
         self.missing_quotes: set = set()
 
@@ -210,21 +211,55 @@ class ReplayData:
                                         "source": "desk levels from the ticket context (replay)"}))
         return out
 
+    def _add_snapshot_walls(self) -> None:
+        """SPY walls from the gamma-monitor snapshots of the replay day itself, effective from each snapshot's own
+        timestamp (what the live runner would read from the monitor at that moment). IWM has no such snapshots."""
+        d = self.root / "snapshots" / f"{self.session:%Y}" / f"{self.session:%m}" / self.session.isoformat()
+        for f in sorted(d.glob("*.json")) if d.is_dir() else []:
+            try:
+                sm = (json.loads(f.read_text()).get("summary") or {})
+                ts = datetime.fromisoformat(str(sm["timestamp_ct"]).replace("Z", "+00:00")).astimezone(CT)
+            except Exception:
+                continue
+            if ts.date() != self.session or sm.get("call_wall_0dte") is None or sm.get("put_wall_0dte") is None:
+                continue
+            self._walls["SPY"].append((ts, {"call_wall": sm["call_wall_0dte"], "put_wall": sm["put_wall_0dte"],
+                                            "zero_gamma": sm.get("zero_gamma_0dte"), "asof_ct": ts.isoformat(timespec="seconds"),
+                                            "source": "SPY gamma monitor snapshot (replay)"}))
+        self._walls["SPY"].sort(key=lambda x: x[0])
+
     def walls(self, sym: str, now: datetime) -> Optional[dict]:
         w = [v for t, v in self._walls.get(sym, []) if t <= now]
         return dict(w[-1]) if w else None
 
     def slot_curves(self, sym: str):
-        if sym != "IWM":
-            return None                     # SPY's current curve includes the replay day itself: unavailable
+        """Look-ahead-free relative-volume curve: the 20 complete IEX sessions BEFORE the replay day (one cached read-only
+        data call per symbol). Never a file that may already include the replay day."""
+        k = ("curve", sym)
+        if k in self._bars:
+            return self._bars[k]
+
+        def go():
+            start = (self.session - timedelta(days=45)).isoformat() + "T00:00:00Z"
+            end = datetime(self.session.year, self.session.month, self.session.day, 8, 30, tzinfo=CT).astimezone(
+                timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            out, tok = [], None
+            for _ in range(6):
+                p = {"timeframe": "5Min", "feed": "iex", "start": start, "end": end, "limit": 10000}
+                if tok:
+                    p["page_token"] = tok
+                j = self._alpaca(f"/v2/stocks/{sym}/bars", p) or {}
+                out += j.get("bars") or []
+                tok = j.get("next_page_token")
+                if not tok:
+                    break
+            return out
         try:
-            j = json.loads((self.root / "pod" / "market_data" / "gamma" / "IWM" / "engine_feed.json").read_text())
-            sess = ((j.get("intraday_feed") or {}).get("bars_5m") or {}).get("sessions_used") or []
-            if any(s >= self.session.isoformat() for s in sess):
-                return None
-            return j["intraday_feed"]["bars_5m"]["slot_curves"]
+            rows = self._cached(f"{sym}_curve_bars.json", go) if self.fetch_ok or (self.cache / f"{sym}_curve_bars.json").exists() else []
+            self._bars[k] = C.slot_curves_from_bars(rows, self.session)
         except Exception:
-            return None
+            self._bars[k] = None
+        return self._bars[k]
 
     def squeeze(self):
         if self._sqz is None:
