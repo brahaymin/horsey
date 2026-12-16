@@ -1475,5 +1475,87 @@ class TestHeaderAndControlWording(unittest.TestCase):
         self.assertIn("keep running", rc)
 
 
+class TestExitPnlCreditSignedFill(unittest.TestCase):
+    """Regression (Dec 16 2026): Alpaca books a debit-vertical close (net credit received) as a NEGATIVE
+    filled_avg_price. P&L must be (credit received - entry debit) x qty x 100, not (negative credit - debit)."""
+
+    def _pos(self, sym, cid, entry, qty, structure="vertical"):
+        legs = ([{"occ": f"{sym}261217C00258000", "strike": 258.0, "side": "buy"},
+                 {"occ": f"{sym}261217C00260000", "strike": 260.0, "side": "sell"}] if structure == "vertical"
+                else [{"occ": f"{sym}261217C00258000", "strike": 258.0, "side": "buy"}])
+        return {"cid": cid, "strategy": "opening_range_break", "label": "Opening-range break with trend", "symbol": sym,
+                "direction": "long", "plan": {"structure": structure, "underlying": sym, "expiry": "2026-12-17",
+                                               "right": "C", "width": 2.0, "legs": legs},
+                "qty": qty, "entry_net": entry, "worst_case": entry * qty * 100, "filled_ct": ct(11, 10).isoformat(),
+                "filled_ts": ct(11, 10).timestamp(), "mae_mfe": {"entry": entry, "low": entry, "high": entry}, "flags": []}
+
+    def _book(self, r, pos, exit_net, reason="take profit"):
+        r.st["positions"].append(pos)
+        r.now = ct(13, 7)
+        r._book_exit(pos, exit_net, reason, ct(13, 7))
+        closed = [c for c in r.st["closed"] if c["cid"] == pos["cid"]][-1]
+        log = [json.loads(l) for l in Path(r.log_path).read_text().splitlines() if l.strip()] if Path(r.log_path).exists() else []
+        ev = [e for e in log if e.get("ev") == "EXIT_FILLED" and e.get("cid") == pos["cid"]][-1]
+        rows = [json.loads(l) for l in Path(r.track_path).read_text().splitlines() if l.strip()]
+        tr = [t for t in rows if t.get("ticket_id") == pos["cid"]][-1]
+        return closed, ev, tr
+
+    def test_iwm_credit_signed_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, _, _ = make_runner(tmp)
+            closed, ev, tr = self._book(r, self._pos("IWM", "IWM-1216", 0.76, 4), -0.95)
+            self.assertEqual(closed["pnl"], 76.0)          # (0.95 - 0.76) x 4 x 100
+            self.assertEqual(ev["pnl"], 76.0)
+            self.assertEqual(tr["realized_pnl_dollars"], 76.0)
+            self.assertEqual(tr["outcome"], "win")
+            self.assertEqual(closed["exit_net"], -0.95)    # the broker's signed fill is kept as recorded
+
+    def test_spy_credit_signed_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, _, _ = make_runner(tmp)
+            closed, ev, tr = self._book(r, self._pos("SPY", "SPY-1216", 2.18, 2), -3.01)
+            self.assertEqual(closed["pnl"], 166.0)         # (3.01 - 2.18) x 2 x 100
+            self.assertEqual(ev["pnl"], 166.0)
+            self.assertEqual(tr["realized_pnl_dollars"], 166.0)
+            self.assertEqual(tr["outcome"], "win")
+
+    def test_credit_signed_losing_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, _, _ = make_runner(tmp)
+            closed, ev, tr = self._book(r, self._pos("SPY", "SPY-LOSS", 2.00, 1), -0.80, "catastrophe stop")
+            self.assertEqual(closed["pnl"], -120.0)        # (0.80 - 2.00) x 1 x 100
+            self.assertEqual(tr["outcome"], "loss")
+
+    def test_debit_signed_control_unchanged(self):
+        """Positive exit value (replay fake broker / spread mark convention) keeps the old arithmetic."""
+        with tempfile.TemporaryDirectory() as tmp:
+            r, _, _ = make_runner(tmp)
+            closed, ev, tr = self._book(r, self._pos("SPY", "SPY-CTRL", 2.32, 2), 2.97)
+            self.assertEqual(closed["pnl"], 130.0)
+            closed, ev, tr = self._book(r, self._pos("IWM", "IWM-CTRL", 0.91, 3), 0.88)
+            self.assertEqual(closed["pnl"], -9.0)
+            self.assertEqual(tr["outcome"], "loss")
+
+    def test_single_leg_and_lone_short_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, _, _ = make_runner(tmp)
+            closed, _, _ = self._book(r, self._pos("SPY", "SPY-SINGLE", 2.23, 1, structure="single"), 1.71)
+            self.assertEqual(closed["pnl"], -52.0)
+            # lone-short buy-back books an approximate spread value that may be negative: a loss, not a credit
+            closed, _, _ = self._book(r, self._pos("IWM", "IWM-LONE", 0.76, 4), -0.10,
+                                      "lone short leg bought back (the long leg had already closed outside the runner; P&L approximate)")
+            self.assertEqual(closed["pnl"], -344.0)
+
+    def test_day_total_dec16(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, _, _ = make_runner(tmp)
+            self._book(r, self._pos("IWM", "IWM-1216", 0.76, 4), -0.95)
+            self._book(r, self._pos("SPY", "SPY-1216", 2.18, 2), -3.01)
+            card = r.finish(ct(15, 0))
+            self.assertEqual(card["pnl"], 242.0)
+            self.assertEqual(card["wins"], 2)
+            self.assertEqual(card["sitout_today"]["result"], "ahead")
+
+
 if __name__ == "__main__":
     unittest.main()

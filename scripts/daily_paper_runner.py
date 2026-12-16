@@ -580,6 +580,31 @@ class LiveData:
 
 
 # ---------------------------------------------------------------- the runner
+def exit_proceeds(pos: dict, exit_net: float, reason: str = "") -> float:
+    """Value received per spread (or contract) when a position is closed, in the same sign convention as entry_net.
+
+    Alpaca reports a multi-leg order that RECEIVES a net credit as a negative filled_avg_price (mleg convention:
+    positive = net debit paid, negative = net credit received). Closing a debit vertical receives a credit, so the
+    exit fill arrives negative (Dec 16 2026: IWM -0.95, SPY -3.01) while entry_net is the positive debit paid.
+    For a debit vertical (entry_net > 0) a negative exit is that credit: the proceeds are its magnitude.
+    Positive exit values (replay fake broker, spread marks, single-leg sale prices) are already the proceeds.
+    Kept as signed: credit structures (entry_net < 0, signed exit minus entry is correct) and the lone-short
+    buy-back, which books an approximate spread value (long mid minus buy-back price) that can be negative as a loss.
+    """
+    x = float(exit_net)
+    if (pos.get("plan") or {}).get("structure") != "vertical":
+        return x
+    if "lone short leg" in (reason or ""):
+        return x
+    try:
+        entry = float(pos.get("entry_net"))
+    except (TypeError, ValueError):
+        return x
+    if x < 0 and entry > 0:
+        return -x
+    return x
+
+
 class DailyPaperRunner:
     def __init__(self, session: date, data: Any, broker: Any, *, run_dir: Path, track_path: Path,
                  wake: Optional[Callable[[dict], dict]] = None, root: Path = ROOT, echo: bool = True,
@@ -1574,7 +1599,8 @@ class DailyPaperRunner:
                    keep_open: bool = False) -> None:
         if not keep_open:
             self.st["positions"] = [p for p in self.st["positions"] if p["cid"] != pos["cid"]]
-        pnl = round((exit_net - pos["entry_net"]) * pos["qty"] * 100.0, 2)
+        proceeds = exit_proceeds(pos, exit_net, reason)
+        pnl = round((proceeds - pos["entry_net"]) * pos["qty"] * 100.0, 2)
         pos = dict(pos) if keep_open else pos
         _xc = self.ctx.get(pos["symbol"]) or {}
         pos["wall_tags_exit"] = self.wall_tags(pos["symbol"], _xc.get("price"), pos.get("em_entry") or (_xc.get("em") or {}).get("em"))
