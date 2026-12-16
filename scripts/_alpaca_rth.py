@@ -3259,6 +3259,17 @@ def vault_sync_after_tick(pe, changed: bool, push: bool, root=None, fingerprint=
                     log.append(f"ahead_{ahead}_not_vault_only:left_alone")
     except Exception as e:
         out["vault_error"] = str(e)[:200]
+    if out.get("pushed"):
+        # Post-push guard (Dec 16 2026): detached live dashboard unlock check, alert-only.
+        # Best-effort; never blocks, delays or raises into the tick / order logic.
+        try:
+            import importlib.util as _ilu
+            _hp = Path(__file__).resolve().parent / "_vault_unlock_hook.py"
+            _spec = _ilu.spec_from_file_location("_vault_unlock_hook", str(_hp))
+            _hook = _ilu.module_from_spec(_spec); _spec.loader.exec_module(_hook)
+            _hook.schedule_after_push(root, "alpaca_rth vault-sync")
+        except BaseException:
+            pass
     out.pop("_index_clean_before", None)
     out["tree_clean"] = not [p for _, p in _porcelain(root, "vault", "index.html")]
     out["log"] = [" ".join(str(x).split()) for x in out["log"]]

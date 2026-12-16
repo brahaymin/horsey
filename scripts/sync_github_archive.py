@@ -977,26 +977,19 @@ def _main_unlocked():
 
 def live_unlock_check_after_push():
     """Post-deploy guard (Dec 15 2026): after a push, confirm the LIVE dashboard unlocks with
-    0 console errors (scripts/vault_live_unlock_check.py). Runs detached so the sync is not held
-    for the Pages deploy; the result is appended to the local log below. Never prints secrets."""
-    checker = os.path.join(REPO_DIR, "scripts", "vault_live_unlock_check.py")
-    py = "/workspace/pw_venv/bin/python"
-    if not os.path.exists(checker) or not os.path.exists(py):
-        print("LIVE_UNLOCK_CHECK_SKIPPED: checker or Playwright venv missing")
-        return
-    log_path = "/tmp/horsey_live_unlock_check.log"
-    env = dict(os.environ)
-    env.setdefault("PYTHONPATH", "/workspace/spy_gamma_venv/lib/python3.13/site-packages")
+    0 console errors (scripts/vault_live_unlock_check.py). Since Dec 16 2026 this delegates to the
+    shared detached hook scripts/_vault_unlock_hook.py (same log, timeout, failure alert, debounce).
+    Never blocks, never raises, never prints secrets."""
     try:
-        with open(log_path, "a") as lf:
-            lf.write(f"\n=== live unlock check started {_time.strftime('%Y-%m-%d %H:%M:%S')} for "
-                     + subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=REPO_DIR, capture_output=True, text=True).stdout.strip() + "\n")
-            lf.flush()
-            subprocess.Popen([py, checker], cwd=REPO_DIR, stdout=lf, stderr=subprocess.STDOUT,
-                             env=env, start_new_session=True)
-        print("LIVE_UNLOCK_CHECK_STARTED:", log_path)
+        import importlib.util as _ilu
+        _hp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_vault_unlock_hook.py")
+        _spec = _ilu.spec_from_file_location("_vault_unlock_hook", _hp)
+        _hook = _ilu.module_from_spec(_spec); _spec.loader.exec_module(_hook)
+        res = _hook.schedule_after_push(REPO_DIR, "sync_github_archive")
+        print("LIVE_UNLOCK_CHECK_STARTED:" if res.get("started") else "LIVE_UNLOCK_CHECK_NOT_STARTED:",
+              "/tmp/horsey_live_unlock_check.log" if res.get("started") else res.get("reason"))
     except Exception as e:
-        print("LIVE_UNLOCK_CHECK_FAILED_TO_START:", e)
+        print("LIVE_UNLOCK_CHECK_FAILED_TO_START:", type(e).__name__)
 
 
 
