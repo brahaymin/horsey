@@ -298,9 +298,9 @@ def build_archive_records(snap, ts_ct, gen_utc_str, run_tag, date_str=None):
 def ensure_repo():
     tar_backup = os.path.join(STORE_ROOT, "horsey_repo_backup.tar.gz")
     if not os.path.exists(os.path.join(REPO_DIR, ".git")):
-        if os.path.exists(tar_backup):
+        if os.path.exists(tar_backup) or os.path.exists(os.path.join(STORE_ROOT, STORE_PARTS_DIRNAME, "manifest.json")):
             os.makedirs(REPO_DIR, exist_ok=True)
-            subprocess.run(["tar", "-xzf", tar_backup, "-C", "/workspace"], check=True)
+            restore_repo_backup_from_store("/workspace")
         else:
             subprocess.run(["git", "clone", "https://github.com/brahaymin/horsey.git", REPO_DIR], check=True)
     subprocess.run(["git", "config", "user.name", "SPY Gamma Structure Monitor"], cwd=REPO_DIR, check=True)
@@ -670,6 +670,28 @@ def reconcile_provisional_closes(rows, now_ct, stamp_ct, fetcher=None, skip_day=
     return fixed
 
 
+def _gap_missing(v):
+    return v is None or (isinstance(v, str) and v.strip() == "")
+
+
+def preopen_gap_from_snapshot(day, snap_root=None):
+    """Pre-market gap recorded in the day's archived pre-open snapshot (snapshots/YYYY/MM/DD/*-pre-open.json)."""
+    try:
+        y, m, d = day.split("-")
+        folder = os.path.join(snap_root or os.path.join(REPO_DIR, "snapshots"), y, m, day)
+        for fn in sorted(os.listdir(folder)):
+            if fn.endswith("-pre-open.json"):
+                with open(os.path.join(folder, fn)) as f:
+                    snap = json.load(f)
+                g = snap.get("gamma_tracker") or {}
+                v = (g.get("tracker_row") or {}).get("premarket_gap_pct", g.get("premarket_gap_pct"))
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    return float(v)
+    except Exception:
+        pass
+    return None
+
+
 def upsert_daily_tracker(snap, run_tag, ts_rows, hist_dir, stamp_ct, now_ct=None, fetch_close=None):
     """Returns the upserted row (or None when this run does not touch the tracker)."""
     g = snap.get("gamma_tracker") or {}
@@ -718,6 +740,15 @@ def upsert_daily_tracker(snap, run_tag, ts_rows, hist_dir, stamp_ct, now_ct=None
                 cur["close_confirmed_ct"] = stamp_ct
         cur["notes"] = tracker_day_notes(ts_rows, day)
         cur["finalized_ct"] = stamp_ct
+        # Dec 16 2026: the pre-market gap is a pre-open field. After the close the monitor's
+        # "gap" compares today's close with the delayed quote, so never take it from a post-close
+        # snapshot. Keep the stored pre-open value; only if it is missing, recover it from the
+        # day's archived pre-open snapshot.
+        if _gap_missing(cur.get("premarket_gap_pct")):
+            recovered = preopen_gap_from_snapshot(day)
+            if recovered is not None:
+                cur["premarket_gap_pct"] = recovered
+                print("daily tracker: pre-market gap missing; restored", recovered, "from the pre-open snapshot")
     rows[day] = _tracker_round(cur)
     if run_tag != "post-close" or (now_ct or parse_stamp_ct(stamp_ct)) is not None:
         reconcile_provisional_closes(rows, now_ct or parse_stamp_ct(stamp_ct), stamp_ct, fetch_close,
@@ -773,24 +804,124 @@ def run_ticker_monitor():
         return None
 
 
-def backup_repo_to_store():
-    """Copy monitor scripts into the durable store and tarball the repo.
+STORE_PART_BYTES = 90 * 1024 * 1024  # the durable store rejects files over 100 MiB ("Invalid argument")
+STORE_PARTS_DIRNAME = "horsey_repo_backup.parts"
 
-    A tar or gzip failure (seen on the FUSE store as 'Invalid argument') is a
-    warning only and must not abort a later commit or push.
+
+def _sha256(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def backup_repo_to_store():
+    """Copy monitor scripts into the durable store and back up the repo.
+
+    Dec 16 2026: the store refuses any file larger than 100 MiB (close fails with
+    "Invalid argument", reported by gzip as "gzip: stdout: Invalid argument"). The repo
+    tarball is ~700 MB, so the old single-file backup stopped working once it grew past
+    that. Now the tarball is built on local disk and copied to the store as parts of at
+    most 90 MiB under STORE_ROOT/horsey_repo_backup.parts/, with a manifest (sha256,
+    part list). Parts are written to a staging dir and swapped in, so a failure keeps the
+    previous backup. Restore: cat the parts in order (see restore_repo_backup_from_store).
+    The legacy single file horsey_repo_backup.tar.gz is left as it is.
+    A backup failure is a warning only and must not abort a later commit or push.
     """
+    import tempfile
     os.makedirs(STORE_ROOT, exist_ok=True)
     for fn in ["spy_gamma_monitor.py", "sync_github_archive.py", "spy_gamma_snapshot.json", "spy_gamma_report.md"]:
         sp = os.path.join("/workspace", fn)
         if os.path.exists(sp):
             shutil.copyfile(sp, os.path.join(STORE_ROOT, fn))
-    tar_backup = os.path.join(STORE_ROOT, "horsey_repo_backup.tar.gz")
+    tmpdir = tempfile.mkdtemp(prefix="horsey_store_backup_")
     try:
-        subprocess.run(["tar", "-czf", tar_backup, "-C", "/workspace", "horsey"], check=True)
+        local_tar = os.path.join(tmpdir, "horsey_repo_backup.tar.gz")
+        last_err = None
+        for attempt in range(2):  # retry once if a file changed while tar was reading it
+            r = subprocess.run(["tar", "-czf", local_tar, "-C", "/workspace", "horsey"], capture_output=True, text=True)
+            if r.returncode == 0 or (r.returncode == 1 and "changed as we read" in (r.stderr or "")):
+                last_err = None
+                break
+            last_err = (r.stderr or "").strip()[-300:]
+        if last_err is not None:
+            raise RuntimeError("local tar failed: " + last_err)
+        # Parts are staged on local disk: the store does not support renaming directories.
+        staging = os.path.join(tmpdir, "parts")
+        final = os.path.join(STORE_ROOT, STORE_PARTS_DIRNAME)
+        os.makedirs(staging)
+        parts = []
+        with open(local_tar, "rb") as f:
+            i = 0
+            while True:
+                chunk = f.read(STORE_PART_BYTES)
+                if not chunk:
+                    break
+                name = "part%03d" % i
+                with open(os.path.join(staging, name), "wb") as out:
+                    out.write(chunk)
+                parts.append(name)
+                i += 1
+        manifest = {"format": "tar.gz split into parts", "parts": parts, "sha256": _sha256(local_tar),
+                    "bytes": os.path.getsize(local_tar), "part_bytes": STORE_PART_BYTES,
+                    "created_ct": datetime.now(CT).isoformat(timespec="seconds")}
+        for name in parts:
+            if os.path.getsize(os.path.join(staging, name)) > STORE_PART_BYTES:
+                raise RuntimeError("part too large: " + name)
+        with open(os.path.join(staging, "manifest.json"), "w") as f:
+            json.dump(manifest, f, indent=1)
+        # Swap in: copy the new parts next to the old ones, replace the manifest last, then drop stale parts.
+        os.makedirs(final, exist_ok=True)
+        for name in parts:
+            shutil.copyfile(os.path.join(staging, name), os.path.join(final, name + ".new"))
+            os.replace(os.path.join(final, name + ".new"), os.path.join(final, name))
+        shutil.copyfile(os.path.join(staging, "manifest.json"), os.path.join(final, "manifest.json.new"))
+        os.replace(os.path.join(final, "manifest.json.new"), os.path.join(final, "manifest.json"))
+        for fn in os.listdir(final):
+            if fn.startswith("part") and fn not in parts:
+                try:
+                    os.unlink(os.path.join(final, fn))
+                except OSError:
+                    pass
+        print("store backup: wrote", len(parts), "part(s) to", final)
         return True
     except Exception as e:
         print("WARNING: store tar backup failed; continuing to push:", e)
         return False
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def restore_repo_backup_from_store(dest_dir="/workspace"):
+    """Restore the repo backup: join the split parts (verified by sha256) or fall back to the legacy single file."""
+    final = os.path.join(STORE_ROOT, STORE_PARTS_DIRNAME)
+    man_path = os.path.join(final, "manifest.json")
+    if os.path.exists(man_path):
+        import tempfile
+        with open(man_path) as f:
+            man = json.load(f)
+        fd, joined = tempfile.mkstemp(prefix="horsey_restore_", suffix=".tar.gz")
+        try:
+            with os.fdopen(fd, "wb") as out:
+                for name in man["parts"]:
+                    with open(os.path.join(final, name), "rb") as part:
+                        shutil.copyfileobj(part, out)
+            if _sha256(joined) != man["sha256"]:
+                raise RuntimeError("store backup parts failed sha256 check")
+            subprocess.run(["tar", "-xzf", joined, "-C", dest_dir], check=True)
+        finally:
+            try:
+                os.unlink(joined)
+            except OSError:
+                pass
+        return "parts"
+    tar_backup = os.path.join(STORE_ROOT, "horsey_repo_backup.tar.gz")
+    if os.path.exists(tar_backup):
+        subprocess.run(["tar", "-xzf", tar_backup, "-C", dest_dir], check=True)
+        return "legacy"
+    return None
 
 
 def push_archive(ok_to_publish):
@@ -973,6 +1104,7 @@ def _main_unlocked():
     pushed = push_archive(ok_to_publish)
     if pushed:
         live_unlock_check_after_push()
+    confirm_push_landed(pushed)
 
 
 def live_unlock_check_after_push():
@@ -1037,7 +1169,57 @@ def stage_allowlist(repo_dir):
     return True, staged
 
 
+def _flush_logs():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+
+
+def _git_out(args, timeout=60):
+    try:
+        r = subprocess.run(["git", "-C", REPO_DIR, *args], capture_output=True, text=True, timeout=timeout)
+        return (r.stdout or "").strip() if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def confirm_push_landed(pushed=None, attempts=5, delay=3.0, sleep_fn=None):
+    """Dec 16 2026: end-of-run confirmation that origin/main holds local HEAD.
+    Uses the absolute repo path (git -C REPO_DIR), retries with a fetch, and flushes output, so a
+    checker never sees an empty value or a half-written log. Prints one summary line:
+    SYNC_CONFIRM_OK / SYNC_CONFIRM_MISMATCH / SYNC_CONFIRM_UNREADABLE with HEAD and origin/main."""
+    sleep_fn = sleep_fn or _time.sleep
+    head = remote = ""
+    status = "SYNC_CONFIRM_UNREADABLE"
+    for i in range(max(1, attempts)):
+        head = _git_out(["rev-parse", "HEAD"])
+        _git_out(["fetch", "-q", "origin", "main"], timeout=120)
+        remote = _git_out(["rev-parse", "origin/main"])
+        if not remote:
+            ls = _git_out(["ls-remote", "origin", "refs/heads/main"], timeout=120)
+            remote = ls.split()[0] if ls else ""
+        if head and remote:
+            if head == remote:
+                status = "SYNC_CONFIRM_OK"
+                break
+            status = "SYNC_CONFIRM_MISMATCH"
+        if i < attempts - 1:
+            sleep_fn(delay)
+    line = f"{status}: HEAD={head[:7] or '?'} origin/main={remote[:7] or '?'} pushed={pushed}"
+    print(line)
+    _flush_logs()
+    return {"status": status, "head": head, "origin_main": remote, "line": line}
+
+
 def main():
+    # Line-buffer output so a redirected log fills as the run goes, not only at exit.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(line_buffering=True)
+        except Exception:
+            pass
     # Whole pull → write → vault build → commit → push sequence is serialized with the
     # Alpaca RTH tick and manual deploys via /tmp/horsey_repo_sync.lock
     with repo_sync_lock(label="sync_github_archive", timeout_sec=600):
