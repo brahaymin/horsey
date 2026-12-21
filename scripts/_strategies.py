@@ -13,7 +13,9 @@ Strategy modules (tag -> rule):
                            band today), |composite| >= 0.89: 5m close beyond the band. Stop: back inside +/- 1 sd.
   composite_swing          |composite| >= 1.09 (TRADE) with a confirmed trend: 1-2DTE, 5m close beyond the last
                            completed bar's extreme. Stop: 5m close back through VWAP.
-Structure for all three is the 1-2DTE debit vertical (the default paper structure).
+Default structure for standard LEAN (0.89 <= |composite| < 1.09) or unconfirmed-trend setups is the 1-2DTE debit
+vertical. Strongest confirmed-trend setups (TRADE grade: |composite| >= 1.09 with trend_confirmed) use single-leg
+directional calls/puts (1-2DTE, or 0DTE strictly before 12:00 PM CT per structure_gate; capped at 1-3 contracts).
 """
 from __future__ import annotations
 
@@ -33,6 +35,18 @@ STRATEGY_LABELS = {
     "composite_swing": "1-2 day swing on a strong composite",
 }
 NUM = r"(\d+(?:\.\d+)?)"
+SINGLE_MAX_CONTRACTS = 3
+
+
+def select_structure(composite: Any, trend_confirmed: bool) -> str:
+    """1-2 DTE debit vertical is the default for standard LEAN setups (0.89 <= |composite| < 1.09) and any
+    unconfirmed trend. Strongest confirmed-trend setups (TRADE grade: |composite| >= 1.09 with trend_confirmed)
+    use single-leg directional calls/puts (CEO paper authorization, Dec 20)."""
+    try:
+        x = abs(float(composite))
+    except (TypeError, ValueError):
+        return "vertical"
+    return "single" if (x >= C.TRADE_CUT - 1e-12 and bool(trend_confirmed)) else "vertical"
 
 
 def next_trading_day(d: date, n: int = 1) -> date:
@@ -56,13 +70,15 @@ def _target(c: float, direction: str, dist: float, walls: Optional[dict] = None)
     return round(t, 2)
 
 
-def _base(strategy, sym, direction, session, trigger_level, invalidate, target, dte, comp, now, extra=None):
+def _base(strategy, sym, direction, session, trigger_level, invalidate, target, dte, comp, now, extra=None,
+          structure: Optional[str] = None):
+    struct = structure if structure is not None else select_structure(comp.get("composite"), bool(comp.get("trend_confirmed")))
     d = {
         "cid": _cid(strategy, sym, direction, session), "source": "strategy", "strategy": strategy,
         "label": STRATEGY_LABELS[strategy], "symbol": sym, "direction": direction, "right": "C" if direction == "long" else "P",
         "trigger": {"op": ">" if direction == "long" else "<", "level": round(float(trigger_level), 2), "kind": "close"},
         "invalidate": {"op": "<" if direction == "long" else ">", "level": round(float(invalidate), 2)},
-        "target": target, "dte": dte, "structure": "vertical", "fade": False,
+        "target": target, "dte": dte, "structure": struct, "fade": False,
         "composite": comp.get("composite"), "grade": comp.get("grade"), "trend_confirmed": bool(comp.get("trend_confirmed")),
         "scored_ct": now.isoformat(timespec="seconds"),
     }

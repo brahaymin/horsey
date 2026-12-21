@@ -540,7 +540,8 @@ class TestRouting(unittest.TestCase):
         cands = S.strategy_candidates("IWM", comp, None, DAY, ct(11, 0), d.bars("IWM", "5Min", ct(11, 0)))
         self.assertTrue(cands)
         self.assertTrue(all(c["symbol"] == "IWM" for c in cands))
-        self.assertTrue(all(c["structure"] == "vertical" for c in cands))
+        want_struct = S.select_structure(comp["composite"], comp["trend_confirmed"])
+        self.assertTrue(all(c["structure"] == want_struct for c in cands))
 
 
 class TestTimeWindowAndExits(unittest.TestCase):

@@ -63,6 +63,7 @@ HARD_FLAT = (14, 55)
 SESSION_END = (15, 0)
 PER_TICKET_CAP = 550.0
 PAIR_CAP = 825.0
+SINGLE_MAX_CONTRACTS = 3         # CEO Dec 20 paper authorization: 1-3 contracts max on single-leg plays
 MAX_ENTRIES = 5                  # same daily cap as runner4
 COMPOSITE_EVENT = 0.89
 STALE_BAR_SEC = 20 * 60              # newest completed 5m bar older than this = stale price data -> no arming
@@ -92,6 +93,28 @@ def _load(name: str):
 _V = _load("_verticals")
 _G = _load("_entry_gates")
 _F = _load("_fill_log")
+
+
+def _make_coid(prefix: str, cid: str, suffix: str) -> str:
+    """Build an Alpaca client_order_id <= 48 chars, keeping prefix and full suffix intact."""
+    max_cid = max(1, 48 - len(prefix) - len(suffix))
+    return f"{prefix}{str(cid)[-max_cid:]}{suffix}"[:48]
+
+
+def _entry_coid(session: date, cid: str, now: datetime) -> str:
+    return _make_coid(f"horsey-dpr-{session.strftime('%m%d')}-", cid, f"-in-{int(now.timestamp())}")
+
+
+def _exit_coid(cid: str, attempt: int, now: datetime) -> str:
+    return _make_coid("horsey-dpr-", cid, f"-out-a{int(attempt)}-{int(now.timestamp())}")
+
+
+def size_single(net: float, cap: float = PER_TICKET_CAP, max_qty: int = SINGLE_MAX_CONTRACTS) -> int:
+    """Size a paper single-leg directional option: 1..max_qty (<= 3) while worst_case <= cap ($550).
+    Returns 0 (skip) if 1 contract exceeds cap."""
+    if net is None or net <= 0 or cap <= 0 or max_qty <= 0:
+        return 0
+    return min(int(V.size_vertical(net, cap=cap)), int(max_qty))
 
 
 def _bias(direction: str) -> str:
@@ -866,6 +889,10 @@ class DailyPaperRunner:
                               comp.get("composite"), bool(comp.get("trend_confirmed")), now, dte)
         if not sg["ok"]:
             R.append(sg["reason"] + (" (tickets are never converted to another structure)" if cand["source"] == "ticket" else ""))
+        elif cand.get("source") == "strategy" and sg.get("structure") == "single":
+            _cx = comp.get("composite")
+            if _cx is None or abs(float(_cx)) < C.TRADE_CUT - 1e-12 or not bool(comp.get("trend_confirmed")):
+                R.append(f"strategy single-leg requires TRADE grade (|composite| >= {C.TRADE_CUT:.2f}) with confirmed trend")
         # gamma regime overlays (SqueezeMetrics prior-day GEX; our GEX is levels only)
         gsign = (regime.get("gamma") or {}).get("sign")
         if gsign is None:
@@ -952,26 +979,40 @@ class DailyPaperRunner:
                 return None, "no price"
             exp = self.session if int(cand.get("dte") or 0) == 0 else next_td(self.session, int(cand["dte"]))
             lk = float(round(px))                         # listed strike nearest spot (SPY / IWM list $1 strikes)
-            plan, tried = None, []
-            for w in V.widths(sym):                       # preferred width first (SPY 5/4/3, IWM 2/1)
-                sk = lk + w if cand["right"] == "C" else lk - w
-                p_ = V.build_vertical(sym, exp, cand["right"], lk, sk)
-                try:
-                    q_ = self.data.quotes([l["occ"] for l in p_["legs"]], now) or {}
-                except Exception:
-                    q_ = {}
-                if all(l["occ"] in q_ for l in p_["legs"]):
-                    plan = p_
-                    break
-                tried.append(f"{w:g}")
-            if plan is None:
-                return None, "no quoted spread at the allowed widths"
+            if structure == "single":
+                occ = FB.occ(sym, exp, cand["right"], lk)
+                plan = {"structure": "single", "underlying": sym, "expiry": exp.isoformat(), "right": cand["right"],
+                        "legs": [{"occ": occ, "strike": lk, "side": "buy"}]}
+            else:
+                plan, tried = None, []
+                for w in V.widths(sym):                   # preferred width first (SPY 5/4/3, IWM 2/1)
+                    sk = lk + w if cand["right"] == "C" else lk - w
+                    p_ = V.build_vertical(sym, exp, cand["right"], lk, sk)
+                    try:
+                        q_ = self.data.quotes([l["occ"] for l in p_["legs"]], now) or {}
+                    except Exception:
+                        q_ = {}
+                    if all(l["occ"] in q_ for l in p_["legs"]):
+                        plan = p_
+                        break
+                    tried.append(f"{w:g}")
+                if plan is None:
+                    return None, "no quoted spread at the allowed widths"
         try:
             q = self.data.quotes([l["occ"] for l in plan["legs"]], now) or {}
         except Exception:
             q = {}
         if any(l["occ"] not in q for l in plan["legs"]):
             return None, "no option quote for the contract"
+        if plan["structure"] == "single":
+            lq = q[plan["legs"][0]["occ"]] or {}
+            bp, ap = lq.get("bid"), lq.get("ask")
+            if ap is not None and float(ap) <= 0:
+                return None, "single-leg ask quote is non-positive"
+            if bp is not None and float(bp) < 0:
+                return None, "single-leg bid quote is negative"
+            if bp is not None and ap is not None and float(bp) > float(ap) + 1e-9:
+                return None, "single-leg quote is crossed (bid > ask)"
         net = self._value(plan, q)
         if not net or net <= 0:
             return None, "no positive net debit"
@@ -1065,7 +1106,8 @@ class DailyPaperRunner:
                     self.st["armed"][cid] = cand
                     newly.append(cid); status = "armed"
                     self.log("CANDIDATE_ARMED", cid=cid, symbol=cand["symbol"], strategy=cand["strategy"],
-                             trigger=cand.get("trigger"), plan=plan_label(res["plan"]), flags=res["flags"], by=label)
+                             structure=res["plan"]["structure"], trigger=cand.get("trigger"),
+                             plan=plan_label(res["plan"]), flags=res["flags"], by=label)
             else:
                 if armed:
                     self.st["armed"].pop(cid, None)
@@ -1075,7 +1117,8 @@ class DailyPaperRunner:
                 status = "entered"
             src = armed or cand
             rows.append({"cid": cid, "strategy": src.get("strategy"), "label": src.get("label"), "symbol": src.get("symbol"),
-                         "direction": src.get("direction"), "trigger": src.get("trigger"), "status": status,
+                         "direction": src.get("direction"), "structure": ((armed or {}).get("plan") or res.get("plan") or {}).get("structure") or src.get("structure"),
+                         "trigger": src.get("trigger"), "status": status,
                          "reasons": res["reasons"], "flags": res.get("flags", []),
                          "plan": plan_label((armed or {}).get("plan") or res.get("plan") or {}),
                          "composite": ((self.ctx.get(src.get("symbol")) or {}).get("comp") or {}).get("composite")})
@@ -1177,7 +1220,7 @@ class DailyPaperRunner:
             return None
         if plan["structure"] == "vertical":
             return V.net_mid(q[plan["legs"][0]["occ"]], q[plan["legs"][1]["occ"]])
-        return q[plan["legs"][0]["occ"]]["mid"]
+        return q[plan["legs"][0]["occ"]].get("mid")
 
     def _same_dir_other_symbol_worst(self, cand: dict) -> float:
         return sum(p["worst_case"] for p in self.st["positions"]
@@ -1287,9 +1330,11 @@ class DailyPaperRunner:
             return None
         if plan["structure"] == "vertical":
             qty = V.size_vertical(net, cap=PER_TICKET_CAP)
-        else:
-            capd = PM.cap_worst_case(int(cand.get("ticket_qty") or 1), net, cap=PER_TICKET_CAP)
+        elif cand.get("source") == "ticket":
+            capd = PM.cap_worst_case(min(int(cand.get("ticket_qty") or 1), SINGLE_MAX_CONTRACTS), net, cap=PER_TICKET_CAP)
             qty = int(capd.get("qty") or 0)
+        else:
+            qty = size_single(net, cap=PER_TICKET_CAP, max_qty=SINGLE_MAX_CONTRACTS)
         if cand.get("source") == "ticket" and cand.get("ticket_qty") and qty:
             qty = min(qty, int(cand["ticket_qty"]))
         if cand.get("qty_cap") and qty:
@@ -1312,7 +1357,7 @@ class DailyPaperRunner:
             self.log("ENTRY_REFUSED_PAIR_CAP", cid=cid, other=self._same_dir_other_symbol_worst(cand), cap=PAIR_CAP,
                      reason=pc.get("reason"))
             return None
-        coid = f"horsey-dpr-{self.session.strftime('%m%d')}-{cid[-24:]}-in-{int(now.timestamp())}"
+        coid = _entry_coid(self.session, cid, now)
         if plan["structure"] == "vertical":
             try:
                 body = V.open_payload(plan, qty, net, q, cid, coid)
@@ -1364,7 +1409,7 @@ class DailyPaperRunner:
         pos = {"cid": cid, "strategy": cand["strategy"], "label": cand.get("label"), "symbol": cand["symbol"],
                "entry_px": _epx, "em_entry": _eem, "tp_underlying": _tp, "tp_source": _tps,
                "wall_tags_entry": self.wall_tags(cand["symbol"], float(_epx) if _epx is not None else None, _eem),
-               "direction": cand["direction"], "plan": plan, "qty": fq, "entry_net": round(fill_px, 4),
+               "direction": cand["direction"], "structure": plan["structure"], "plan": plan, "qty": fq, "entry_net": round(fill_px, 4),
                "worst_case": V.worst_case(fill_px, fq), "filled_ct": now.isoformat(timespec="seconds"), "filled_ts": fill_ts,
                "invalidate": cand.get("invalidate"), "target": cand.get("target"),
                "dte0": plan["expiry"] == self.session.isoformat(), "be_armed": False,
@@ -1375,7 +1420,7 @@ class DailyPaperRunner:
                "entry_leg_mids": {l["occ"]: (q.get(l["occ"]) or {}).get("mid") for l in plan["legs"]}, **_grade}
         self.st["positions"].append(pos)
         self._log_fill("entry", pos, q, fill_px, fq, now)
-        self.log("ENTRY_FILLED", cid=cid, symbol=cand["symbol"], plan=plan_label(plan), qty=fq, net=fill_px,
+        self.log("ENTRY_FILLED", cid=cid, symbol=cand["symbol"], structure=plan["structure"], plan=plan_label(plan), qty=fq, net=fill_px,
                  worst_case=pos["worst_case"], bar_close=evidence["bar"].get("c"), entry_tag=_grade["entry_tag"],
                  entry_composite=_grade["entry_composite"], entry_gate_margin=_grade["entry_gate_margin"])
         return pos
@@ -1538,10 +1583,11 @@ class DailyPaperRunner:
                     pass
             self.log("EXIT_PENDING_CANCELLED", cid=pos["cid"], n=len(pend))
             return {"action": "pending_cancelled"}
+        attempt = int(pos.get("exit_attempts") or 0) + 1
+        exit_coid = _exit_coid(pos["cid"], attempt, now)
         if plan["structure"] == "vertical":
-            mkt = hm(now) >= EXITS_IN or pos["exit_attempts"] >= 1 or value is None
-            cp = V.close_plan(plan, pos["qty"], live, None if mkt else value,
-                              f"horsey-dpr-{pos['cid'][-24:]}-out-{int(now.timestamp())}")
+            mkt = hm(now) >= EXITS_IN or int(pos.get("exit_attempts") or 0) >= 1 or value is None
+            cp = V.close_plan(plan, pos["qty"], live, None if mkt else value, exit_coid)
             if not cp.get("ok"):
                 if cp.get("code") == "NOT_OPEN":
                     self.log("EXIT_SKIPPED_NOT_HELD", cid=pos["cid"], note="broker holds neither leg; closed outside the runner")
@@ -1558,19 +1604,29 @@ class DailyPaperRunner:
                 self.log("EXIT_SKIPPED_NOT_LONG", cid=pos["cid"])
                 self._book_exit(pos, value if value is not None else 0.0, reason + " (closed outside the runner)", now, external=True)
                 return {"action": "not_long"}
+            pos["exit_attempts"] = attempt
             r = RO.guarded_exit(self.req, plan["legs"][0]["occ"], qty, exit_side="sell", log=self.log, tag=pos["cid"],
                                 run_dirs=[self.run_dir], root=self.root, sleep=self.sleep,
                                 build_order=lambda qq: {"symbol": plan["legs"][0]["occ"], "qty": str(int(qq)), "side": "sell",
-                                                        "type": "market", "time_in_force": "day"})
+                                                        "type": "market", "time_in_force": "day",
+                                                        "client_order_id": exit_coid})
             if r.get("action") == "sent":
                 o = self._wait_fill(r.get("order") or {})
                 if o.get("status") == "filled":
                     self._book_exit(pos, float(o.get("filled_avg_price") or value or 0), reason, now, q=q)
+                else:
+                    try:
+                        self.req("DELETE", f"/v2/orders/{o.get('id')}")
+                    except Exception:
+                        pass
+                    self.log("EXIT_UNFILLED_RETRY", cid=pos["cid"], reason=reason, attempt=attempt,
+                             client_order_id=exit_coid)
+                    return {"action": "unfilled", "client_order_id": exit_coid}
             return r
         if RO.is_killed([self.run_dir], root=self.root):
             self.log("EXIT_SKIPPED_KILLED", cid=pos["cid"])
             return {"action": "killed"}
-        pos["exit_attempts"] += 1
+        pos["exit_attempts"] = attempt
         try:
             o = self.req("POST", "/v2/orders", body=body)
         except Exception as e:
@@ -1582,8 +1638,8 @@ class DailyPaperRunner:
                 self.req("DELETE", f"/v2/orders/{o.get('id')}")
             except Exception:
                 pass
-            self.log("EXIT_UNFILLED_RETRY", cid=pos["cid"], reason=reason)
-            return {"action": "unfilled"}
+            self.log("EXIT_UNFILLED_RETRY", cid=pos["cid"], reason=reason, attempt=attempt, client_order_id=exit_coid)
+            return {"action": "unfilled", "client_order_id": exit_coid}
         filled = int(float(o.get("filled_qty") or qty))
         px = float(o["filled_avg_price"]) if o.get("filled_avg_price") is not None else float(value or 0)
         if filled < pos["qty"]:
@@ -1609,7 +1665,7 @@ class DailyPaperRunner:
         pos.pop("pending_exit", None)
         self.st["closed"].append(pos)
         self._log_fill("exit", pos, q or {}, exit_net, pos["qty"], now)
-        self.log("EXIT_FILLED", cid=pos["cid"], reason=reason, net=exit_net, pnl=pnl)
+        self.log("EXIT_FILLED", cid=pos["cid"], structure=pos["plan"]["structure"], reason=reason, net=exit_net, pnl=pnl)
         self._append_trade(pos)
 
     def _append_trade(self, pos: dict) -> None:
@@ -1619,6 +1675,7 @@ class DailyPaperRunner:
         row = {"trade_id": f"DPR-{self.session.strftime('%m%d')}-{pos['cid']}", "ticket_id": pos["cid"],
                "execution_source": "alpaca_paper" if self.mode == "live" else f"{self.mode}_fake_broker",
                "strategy": pos["strategy"], "strategy_label": pos.get("label"), "symbol": pos["symbol"],
+               "structure": pos["plan"]["structure"],
                "instrument": "option_debit_spread" if pos["plan"]["structure"] == "vertical" else ("option_call" if pos["plan"]["right"] == "C" else "option_put"),
                "direction": pos["direction"], "qty": pos["qty"], "opened_ct": pos["filled_ct"], "closed_ct": pos.get("exit_ct"),
                "entry_price": pos["entry_net"], "exit_price": pos.get("exit_net"), "realized_pnl_dollars": pnl,
@@ -1654,7 +1711,7 @@ class DailyPaperRunner:
 
     def lone_leg_check(self, now: datetime, killed: Optional[dict]) -> None:
         """Every loop: a spread whose broker position has only ONE leg is handled at once (short: buy back; long: keep)."""
-        vs = [p for p in self.st["positions"] if p["plan"]["structure"] == "vertical"]
+        vs = [p for p in self.st["positions"] if p["plan"].get("structure") == "vertical" and len(p["plan"].get("legs") or []) == 2]
         if not vs:
             return
         try:
@@ -1749,7 +1806,7 @@ class DailyPaperRunner:
         plan = {k: v for k, v in pos["plan"].items() if k not in ("legs", "width")}
         plan.update(structure="single", legs=[dict(lo)])
         basis = (pos.get("entry_leg_mids") or {}).get(lo["occ"]) or self._leg_mid(lo["occ"], now) or pos["entry_net"]
-        pos.update(plan=plan, qty=int(min(held, float(pos["qty"]))), entry_net=round(float(basis), 4), lone_leg="long",
+        pos.update(plan=plan, structure="single", qty=int(min(held, float(pos["qty"]))), entry_net=round(float(basis), 4), lone_leg="long",
                    mae_mfe={"entry": basis, "low": basis, "high": basis}, be_armed=False)
         self.log("LONE_LONG_KEPT_AS_SINGLE", cid=pos["cid"], qty=pos["qty"], basis=pos["entry_net"])
         self.wake_once(now, pos["cid"], "lone long leg", f"{label}: the short leg is gone; the long leg stays open as a single-leg position under the ticket's exits (stop basis is the leg's entry price). No new order was sent.")
@@ -1833,14 +1890,20 @@ class DailyPaperRunner:
         self.now = now
         rows = self.st["closed"]
         by: Dict[str, dict] = {}
+        by_struct: Dict[str, dict] = {}
         for p in rows:
             s = by.setdefault(p["strategy"], {"label": S.STRATEGY_LABELS.get(p["strategy"], p["strategy"]), "trades": 0, "wins": 0, "pnl": 0.0})
             s["trades"] += 1
             s["wins"] += 1 if (p.get("pnl") or 0) > 0 else 0
             s["pnl"] = round(s["pnl"] + (p.get("pnl") or 0), 2)
+            st_key = (p.get("plan") or {}).get("structure") or p.get("structure") or "vertical"
+            bs = by_struct.setdefault(st_key, {"trades": 0, "wins": 0, "pnl": 0.0})
+            bs["trades"] += 1
+            bs["wins"] += 1 if (p.get("pnl") or 0) > 0 else 0
+            bs["pnl"] = round(bs["pnl"] + (p.get("pnl") or 0), 2)
         card = {"session": self.session.isoformat(), "built_ct": now.isoformat(timespec="seconds"), "mode": self.mode,
                 "trades": len(rows), "wins": sum(1 for p in rows if (p.get("pnl") or 0) > 0),
-                "pnl": round(sum(p.get("pnl") or 0 for p in rows), 2), "by_strategy": by,
+                "pnl": round(sum(p.get("pnl") or 0 for p in rows), 2), "by_strategy": by, "by_structure": by_struct,
                 "open_positions_left": len(self.st["positions"]), "checkpoints": self.st["checkpoints_done"],
                 "scorings": len(self.st["scorings"])}
         # Sit-out score for today (display only): realized P&L vs $0 for staying flat, and the A-grade / quota split.
@@ -1855,6 +1918,7 @@ class DailyPaperRunner:
             trades = [json.loads(l) for l in Path(self.track_path).read_text().splitlines() if l.strip()]
             card["week"] = PM.build_scorecard(trades, now).get("week")
             wk: Dict[str, dict] = {}
+            wk_struct: Dict[str, dict] = {}
             ws = PM.week_start_ct(now)
             for t in trades:
                 if not str(t.get("trade_id", "")).startswith("DPR-"):
@@ -1866,7 +1930,13 @@ class DailyPaperRunner:
                 s["trades"] += 1
                 s["wins"] += 1 if (t.get("realized_pnl_dollars") or 0) > 0 else 0
                 s["pnl"] = round(s["pnl"] + (t.get("realized_pnl_dollars") or 0), 2)
+                st_key = t.get("structure") or ("vertical" if t.get("instrument") == "option_debit_spread" else "single")
+                ws_ = wk_struct.setdefault(st_key, {"trades": 0, "wins": 0, "pnl": 0.0})
+                ws_["trades"] += 1
+                ws_["wins"] += 1 if (t.get("realized_pnl_dollars") or 0) > 0 else 0
+                ws_["pnl"] = round(ws_["pnl"] + (t.get("realized_pnl_dollars") or 0), 2)
             card["week_by_strategy"] = wk
+            card["week_by_structure"] = wk_struct
         except FileNotFoundError:
             pass
         self._write("scorecard.json", card)
@@ -1875,7 +1945,7 @@ class DailyPaperRunner:
         return card
 
     def _pos_view(self, p: dict) -> dict:
-        return {"cid": p["cid"], "symbol": p["symbol"], "plan": plan_label(p["plan"]), "qty": p["qty"],
+        return {"cid": p["cid"], "symbol": p["symbol"], "structure": (p.get("plan") or {}).get("structure") or p.get("structure"), "plan": plan_label(p["plan"]), "qty": p["qty"],
                 "entry_net": p["entry_net"], "worst_case": p["worst_case"], "filled_ct": p["filled_ct"]}
 
 
