@@ -62,6 +62,107 @@ def metrics(h,asof):
         out['recent_levels'][str(n)]={'prior_high':hi,'prior_low':lo,'traded_above_high':out['high']>hi,'traded_below_low':out['low']<lo,'swept_low_and_reclaimed_close':out['low']<lo<close,'swept_high_and_rejected_close':out['high']>hi>close}
     return out
 
+# ------------------------------------------------------------------ Daily-bar repair for a Yahoo NaN/missing completed-session Close (Dec 23 2026)
+# Yahoo daily bars can carry Close=NaN (Open/High/Low/Volume present) or omit the row for a
+# completed session. metrics() drops such rows, which silently moved the "completed session" back
+# one day and exited rc 2. Repair ONLY the expected completed session, ONLY from a source whose own
+# timestamp is dated on that session and stamped at/after its close; otherwise leave the row alone
+# (fail closed: metrics stays 'stale', exit rc 2).
+REPAIR_MIN_STAMP=dt.time(15,59)
+def _stamp_ny(v,naive_tz=NY):
+    if v in (None,'','None'):return None
+    try:
+        if isinstance(v,(int,float)) and not isinstance(v,bool):t=pd.Timestamp(float(v),unit='s',tz=UTC)
+        else:
+            t=pd.Timestamp(v)
+            if t.tzinfo is None:t=t.tz_localize(naive_tz)
+        return t.tz_convert(NY)
+    except Exception:return None
+
+def _finite_pos(v):
+    try:x=float(v)
+    except Exception:return None
+    return x if math.isfinite(x) and x>0 else None
+
+def previous_session(d):
+    """Latest NYSE session on or before d (weekends/holidays roll back). Unknown calendar year: unchanged."""
+    x=d
+    for _ in range(10):
+        s=is_nyse_session(x)
+        if s is None or s:return x
+        x-=dt.timedelta(days=1)
+    return d
+
+def yahoo_meta_close(meta,session):
+    """Yahoo regularMarketPrice only when regularMarketTime is dated ON the session at/after the close."""
+    meta=meta or {};px=_finite_pos(meta.get('regularMarketPrice'));t=_stamp_ny(meta.get('regularMarketTime'))
+    if px is None or t is None or t.date()!=session or t.time()<REPAIR_MIN_STAMP:return None
+    return {'close':px,'stamp':t.isoformat()}
+
+def cboe_quote_close(q,session):
+    """Cboe delayed quote 'close' only when last_trade_time is dated ON the session at/after the close."""
+    d=(q or {}).get('data') or {}
+    px=_finite_pos(d.get('close'));t=_stamp_ny(d.get('last_trade_time'),NY)
+    if px is None or t is None or t.date()!=session or t.time()<REPAIR_MIN_STAMP:return None
+    ohl={k:_finite_pos(d.get(k)) for k in ('open','high','low')}
+    return dict({'close':px,'stamp':t.isoformat()},**ohl)
+
+def intraday_session_bar(intra,session):
+    """Aggregate of regular-hours intraday bars dated ON the session; accepted only if the last bar is at/after 15:55 ET."""
+    if intra is None or getattr(intra,'empty',True):return None
+    try:
+        idx=_ny_index(intra);b=intra.copy();b.index=idx
+        b=b[(b.index.date==session)&(b.index.time>=dt.time(9,30))&(b.index.time<dt.time(16,0))].dropna(subset=['Close'])
+        if b.empty or b.index[-1].time()<dt.time(15,55):return None
+        px=_finite_pos(b.Close.iloc[-1])
+        if px is None:return None
+        return {'close':px,'stamp':b.index[-1].isoformat(),'open':_finite_pos(b.Open.iloc[0]),'high':_finite_pos(b.High.max()),'low':_finite_pos(b.Low.min())}
+    except Exception:return None
+
+def repair_completed_close(sym,h,meta,session,cboe_quote=None,intraday=None):
+    """Return (history, note|None). note records what was repaired and from which verified source."""
+    if h is None or getattr(h,'empty',True) or sym.endswith('=F'):return h,None
+    rows=[i for i,d in enumerate(h.index.date) if d==session]
+    if rows and _finite_pos(h.Close.iloc[rows[-1]]) is not None:return h,None
+    later=[d for d in h.index.date if d>session]
+    # Only repair the latest completed session: a later row (e.g. today's live bar) means the
+    # Yahoo quote stamp belongs to that later session, and history gaps are not back-filled blindly.
+    problem='nan_close' if rows else 'missing_row'
+    cands=[]
+    ym=yahoo_meta_close(meta,session)
+    if ym:cands.append(('yahoo_regularMarketPrice_stamped_on_session',ym))
+    cq=cboe_quote_close(cboe_quote,session)
+    if cq:cands.append(('cboe_quote_close_last_trade_on_session',cq))
+    ib=intraday_session_bar(intraday,session)
+    if ib:cands.append(('yahoo_intraday_last_regular_bar_on_session',ib))
+    if not cands:
+        return h,{'symbol':sym,'session':session.isoformat(),'problem':problem,'repaired':False,'reason':'no verified source dated on the completed session'}
+    src,val=cands[0]
+    note={'symbol':sym,'session':session.isoformat(),'problem':problem,'repaired':True,'close':val['close'],'close_source':src,'source_stamp':val['stamp'],
+          'crosschecks':[{'source':s,'close':v['close']} for s,v in cands[1:]]}
+    disagree=[c for c in note['crosschecks'] if abs(c['close']/val['close']-1)>0.002]
+    if disagree:note['crosscheck_disagreement_over_0.2pct']=True
+    h=h.copy()
+    if rows:
+        ix=h.index[rows[-1]]
+    else:
+        tz=h.index.tz;ix=pd.Timestamp(dt.datetime.combine(session,dt.time(0)))
+        ix=ix.tz_localize(tz) if tz is not None else ix
+        for col in ['Open','High','Low','Close','Adj Close']:
+            if col in h.columns:h.loc[ix,col]=float('nan')
+        if 'Volume' in h.columns:h.loc[ix,'Volume']=0
+        # OHLC for an inserted row: prefer the Cboe quote (same session), else intraday aggregate.
+        ohl_src=cq if cq and all(cq.get(k) for k in ('open','high','low')) else ib
+        if ohl_src:
+            for col,k in [('Open','open'),('High','high'),('Low','low')]:
+                if ohl_src.get(k) is not None:h.loc[ix,col]=ohl_src[k]
+            note['ohl_source']='cboe_quote' if ohl_src is cq else 'yahoo_intraday_aggregate'
+        h=h.sort_index()
+    h.loc[ix,'Close']=val['close']
+    if 'Adj Close' in h.columns and not rows:h.loc[ix,'Adj Close']=val['close']
+    note['later_rows_present']=bool(later)
+    return h,note
+
 def chain_rows(j,now):
     rows=[];excluded={};expired=0
     for o in j['data']['options']:
@@ -350,7 +451,9 @@ def es_overnight_spy_terms(es,spy_hist):
     if not es or es.get('ref') is None or spy_hist is None or getattr(spy_hist,'empty',True):return dict(out,status='unavailable')
     d=dt.datetime.fromisoformat(es['ref_time_ct']).date();h=spy_hist[[x==d for x in spy_hist.index.date]]
     if h.empty:return dict(out,status='unavailable_no_spy_close_for_reference_date')
-    sc=float(h.Close.iloc[-1]);ratio=sc/es['ref'];cv=lambda v:v*ratio if v is not None else None
+    sc=float(h.Close.iloc[-1])
+    if not math.isfinite(sc) or not math.isfinite(float(es['ref'])) or float(es['ref'])==0:return dict(out,status='unavailable_nonfinite_spy_close_for_reference_date')
+    ratio=sc/es['ref'];cv=lambda v:v*ratio if v is not None else None
     return dict(out,status='estimate',window=ON_WINDOW_LABEL,ratio_spy_per_es=ratio,spy_reference_close=sc,es_high=es.get('high'),es_low=es.get('low'),
                 high_time_ct=es.get('high_time_ct'),low_time_ct=es.get('low_time_ct'),spy_equiv_high=cv(es.get('high')),spy_equiv_low=cv(es.get('low')),spy_equiv_p0820=cv(es.get('p0820')))
 
@@ -375,6 +478,8 @@ def tracker_md_lines(g,fmt):
 def main():
     ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--asof');ap.add_argument('--offline',action='store_true');ap.add_argument('--data-dir',default='/workspace/spy_gamma_data');ap.add_argument('--output',default='/workspace/spy_gamma_snapshot.json');ap.add_argument('--summary',default='/workspace/spy_gamma_summary.md');ap.add_argument('--rate',type=float,default=.04);ap.add_argument('--dividend-yield',type=float,default=.012);ap.add_argument('--headlines-json',default='/workspace/spy_gamma_headlines.json');ap.add_argument('--history-jsonl',default='/workspace/horsey/history/timeseries.jsonl');a=ap.parse_args()
     now=dt.datetime.now(UTC);local=now.astimezone(NY);asof=dt.date.fromisoformat(a.asof) if a.asof else local.date() if local.hour>=16 else local.date()-dt.timedelta(days=1)
+    requested_asof=asof
+    if not a.asof:asof=previous_session(asof)  # weekend/holiday: the prior calendar day is not a session (Mon pre-open -> Friday)
     directory=Path(a.data_dir);directory.mkdir(parents=True,exist_ok=True);errors=[];sources=[]
     def fetch_json(url,name):
         p=directory/name
@@ -445,9 +550,35 @@ def main():
                 ix=matches[-1]
                 for col,val in [('Open',float(bars.Open.iloc[0])),('High',float(bars.High.max())),('Low',float(bars.Low.min())),('Close',close),('Volume',int(bars.Volume.sum()))]:h.loc[ix,col]=val
             ys[sym]=(h,meta,intra)
+    # Repair a NaN/missing Yahoo Close on the expected completed session from a date-verified source.
+    bar_repairs=[]
+    for s_ in SYMS:
+        if s_.endswith('=F'):continue
+        h_,meta_,intra_=ys[s_]
+        if h_ is None or getattr(h_,'empty',True):continue
+        idx_=[i for i,d in enumerate(h_.index.date) if d==asof]
+        if idx_ and _finite_pos(h_.Close.iloc[idx_[-1]]) is not None:continue
+        cq_=None
+        cp_=directory/('quotes_'+s_.replace('^','_')+'.json')
+        if not a.offline:
+            try:
+                rr_=cboe_request(BASE+'quotes/'+s_.replace('^','_')+'.json')
+                if rr_.status_code==200:cq_=rr_.json()
+            except Exception:cq_=None
+        else:
+            try:cq_=json.loads(cp_.read_text()) if cp_.exists() else None
+            except Exception:cq_=None
+        ib_=intra_
+        if ib_ is None and not a.offline:
+            try:ib_=yf.Ticker(s_).history(period='5d',interval='5m',prepost=False,timeout=20)
+            except Exception as e:errors.append({'source':'yfinance 5m bar repair','symbol':s_,'error':str(e)});ib_=None
+        h2_,note_=repair_completed_close(s_,h_,meta_,asof,cq_,ib_)
+        if note_:
+            bar_repairs.append(note_)
+            if note_.get('repaired'):ys[s_]=(h2_,meta_,intra_)
     assets={s:metrics(v[0],asof) for s,v in ys.items()};spy=assets['SPY']
     # If a holiday, use the most recent completed SPY session for comparison.
-    if spy.get('session') and not a.asof:asof=dt.date.fromisoformat(spy['session'])
+    if spy.get('session') and not a.asof and is_nyse_session(asof) is not True:asof=dt.date.fromisoformat(spy['session'])
     # LIVE overlay (only when not pinned by --asof and not --offline replay): if Yahoo has a fresher
     # session row (today's partial daily bar, or a regularMarketPrice stamped today) than the completed
     # session, recompute metrics through today so close/1D%/SMA distances are live intraday. The prior
@@ -482,6 +613,13 @@ def main():
             except Exception as e:errors.append({'source':'live_overlay','symbol':s_,'error':str(e)})
         spy=assets['SPY']
         if live_session and spy.get('live') and not a.asof:asof=dt.date.fromisoformat(spy['completed_session'])
+    for rp_ in bar_repairs:
+        m_=assets.get(rp_['symbol'])
+        if isinstance(m_,dict):
+            tgt_=m_.get('completed') if m_.get('live') and isinstance(m_.get('completed'),dict) else m_
+            if rp_.get('repaired') and tgt_.get('session')==rp_['session']:tgt_['close_source']=rp_['close_source'];tgt_['bar_repair_note']=rp_
+            elif not rp_.get('repaired'):m_['bar_repair_note']=rp_
+    spy=assets['SPY']
     cboe=fetch_json(BASE+'options/SPY.json','cboe_SPY_options.json')
     # _SPY.json often still 403s even with browser headers; SPY.json is sufficient for GEX. Never hard-fail if the alt chain is missing.
     alt=fetch_json(BASE+'options/_SPY.json','cboe__SPY_options.json')
@@ -559,9 +697,9 @@ def main():
         wanted={asof.isoformat()}
         if live_session: wanted.add(live_session.isoformat())
         headlines=[x for x in json.loads(Path(a.headlines_json).read_text()) if x.get('session') in wanted]
-    result={'schema_version':'1.0','generated_at_utc':now.isoformat(),'requested_completed_session':asof.isoformat(),'live_quote_session':live_session.isoformat() if live_session else None,'spy_regular_close':spy.get('regular_close',spy.get('close')),'replay_mode':a.offline,'spy':spy,'options_gex':options,'volatility':{'term_structure':term,'cboe_crosschecks':vol},'assets':assets,'futures':futures,'gamma_tracker':gamma_tracker,'intraday_feed':intraday_feed,'verified_headlines':headlines,'headlines_status':'dated manually verified public reporting; no automatic claim of verification' if headlines else 'unavailable; supply dated verified article metadata via --headlines-json','sources':sources,'data_normalizations':adjustments,'errors':errors,'methodology':{'sma':'arithmetic mean of last N unadjusted Close observations through completed session; source quotes snapped to 0.0001 to suppress Yahoo float32 artifacts; no dividends adjustment','returns':'close-to-close; 1, 5, 20 trading observations; split-adjusted Yahoo OHLC, dividends unadjusted','volume':'session shares / mean prior 20 completed sessions, excluding today; share volume is NOT signed fund flow','gamma_flip':'reprice all unexpired gammas at trial spot using frozen IV Black-Scholes; cumulative strike crossing separately named and is not a dealer zero-gamma spot','data_limits':'public delayed data; OI typically prior session and not verified intraday; rounded source gamma; actual dealer position unknown; no level independently validates actual dealer hedging','rate_and_dividend':'explicit configurable model assumptions, NOT measured market inputs'}}
+    result={'schema_version':'1.0','generated_at_utc':now.isoformat(),'requested_completed_session':asof.isoformat(),'live_quote_session':live_session.isoformat() if live_session else None,'spy_regular_close':spy.get('regular_close',spy.get('close')),'replay_mode':a.offline,'spy':spy,'options_gex':options,'volatility':{'term_structure':term,'cboe_crosschecks':vol},'assets':assets,'futures':futures,'gamma_tracker':gamma_tracker,'intraday_feed':intraday_feed,'verified_headlines':headlines,'headlines_status':'dated manually verified public reporting; no automatic claim of verification' if headlines else 'unavailable; supply dated verified article metadata via --headlines-json','sources':sources,'data_normalizations':adjustments,'daily_bar_repairs':bar_repairs,'errors':errors,'methodology':{'sma':'arithmetic mean of last N unadjusted Close observations through completed session; source quotes snapped to 0.0001 to suppress Yahoo float32 artifacts; no dividends adjustment','returns':'close-to-close; 1, 5, 20 trading observations; split-adjusted Yahoo OHLC, dividends unadjusted','volume':'session shares / mean prior 20 completed sessions, excluding today; share volume is NOT signed fund flow','gamma_flip':'reprice all unexpired gammas at trial spot using frozen IV Black-Scholes; cumulative strike crossing separately named and is not a dealer zero-gamma spot','data_limits':'public delayed data; OI typically prior session and not verified intraday; rounded source gamma; actual dealer position unknown; no level independently validates actual dealer hedging','rate_and_dividend':'explicit configurable model assumptions, NOT measured market inputs'}}
     lines=['# SPY Gamma Structure & Regime Snapshot',f'Generated {now.isoformat()} | completed session {asof} | replay={a.offline}','', '| Symbol | Close | 1D % | 5D % | 20D % | Volume | Vol / prior20 | 200 SMA |','|---|---:|---:|---:|---:|---:|---:|---:|']
-    fmt=lambda v,n=4:'NA' if v is None else f'{v:,.{n}f}'
+    fmt=lambda v,n=4:'NA' if v is None or not math.isfinite(float(v)) else f'{v:,.{n}f}'
     for s in SYMS:
         m=assets[s];r=m.get('returns_pct',{});lines.append(f"| {s} | {fmt(m.get('close'))} | {fmt(r.get('1'))} | {fmt(r.get('5'))} | {fmt(r.get('20'))} | {fmt(m.get('volume'),0)} | {fmt(m.get('volume_vs_prior_20'))} | {fmt(m.get('sma',{}).get('200',{}).get('value'),6)} |")
     if options.get('status')=='ok':
