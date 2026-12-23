@@ -155,5 +155,128 @@ class EsOvernightSpyTermsTests(unittest.TestCase):
         json.dumps(out, allow_nan=False)
 
 
+class HistoricalGapRepairTests(unittest.TestCase):
+    def _hist_with_t1_nan(self, n_days=25):
+        dates = pd.bdate_range("2026-11-19", "2026-12-23", tz=NY)
+        vals = [700.0 + i for i in range(len(dates))]
+        df = pd.DataFrame({
+            "Open": vals,
+            "High": [v + 2.0 for v in vals],
+            "Low": [v - 2.0 for v in vals],
+            "Close": vals,
+            "Adj Close": vals,
+            "Volume": [50_000_000] * len(dates),
+        }, index=dates)
+        # Corrupt Dec 22 (T-1) Close -> NaN, set Dec 23 Close = 734.44
+        dec22 = [ix for ix in df.index if ix.date() == dt.date(2026, 12, 22)][0]
+        dec23 = [ix for ix in df.index if ix.date() == dt.date(2026, 12, 23)][0]
+        df.loc[dec22, "Close"] = float("nan")
+        df.loc[dec22, "Volume"] = 42_000_000
+        df.loc[dec23, "Close"] = 734.44
+        return df
+
+    def test_t1_nan_close_repaired_fixes_prev_close_1d_vol_and_sma(self):
+        h = self._hist_with_t1_nan()
+        cboe_hist = {
+            "data": [
+                {"date": "2026-12-21", "open": 730.0, "high": 732.0, "low": 729.0, "close": 731.48, "volume": 49_000_000},
+                {"date": "2026-12-22", "open": 728.85, "high": 729.06, "low": 724.55, "close": 728.70, "volume": 40_170_356},
+            ]
+        }
+        h2, notes = mon.repair_history_gaps("SPY", h, dt.date(2026, 12, 23), cboe_hist=cboe_hist)
+        self.assertTrue(any(n["session"] == "2026-12-22" and n["repaired"] for n in notes))
+        m = mon.metrics(h2, dt.date(2026, 12, 23))
+        self.assertEqual(m["status"], "ok")
+        self.assertAlmostEqual(m["previous_close"], 728.70, places=4)
+        self.assertAlmostEqual(m["returns_pct"]["1"], (734.44 / 728.70 - 1) * 100, places=4)
+        # Existing finite volume (42M) on the NaN row is preserved in prior-20 average
+        self.assertLess(m["volume_average_prior_20"], 50_000_000)
+        self.assertIn("20", m["sma"])
+
+    def test_missing_t1_vix_row_repaired_from_cboe_csv(self):
+        dates = pd.DatetimeIndex([
+            pd.Timestamp("2026-12-18", tz=NY),
+            pd.Timestamp("2026-12-21", tz=NY),
+            pd.Timestamp("2026-12-23", tz=NY),
+        ])
+        h = pd.DataFrame({
+            "Open": [21.19, 17.74, 16.5],
+            "High": [21.19, 17.94, 16.8],
+            "Low": [17.15, 16.85, 15.6],
+            "Close": [17.39, 17.00, 15.73],
+            "Volume": [0, 0, 0],
+        }, index=dates)
+        csv_text = "DATE,OPEN,HIGH,LOW,CLOSE\n12/21/2026,17.74,17.94,16.85,17.00\n12/22/2026,17.50,18.22,17.08,17.35\n"
+        h2, notes = mon.repair_history_gaps("^VIX", h, dt.date(2026, 12, 23), vix_csv=csv_text)
+        self.assertEqual(len(notes), 1)
+        self.assertTrue(notes[0]["repaired"])
+        self.assertEqual(notes[0]["problem"], "missing_row")
+        self.assertEqual(notes[0]["close_source"], "cboe_vix_history_csv_on_session")
+        m = mon.metrics(h2, dt.date(2026, 12, 23))
+        self.assertAlmostEqual(m["previous_close"], 17.35, places=4)
+        self.assertAlmostEqual(m["returns_pct"]["1"], (15.73 / 17.35 - 1) * 100, places=4)
+
+    def test_date_mismatch_rejected_for_historical_gap(self):
+        dates = pd.DatetimeIndex([
+            pd.Timestamp("2026-12-21", tz=NY),
+            pd.Timestamp("2026-12-22", tz=NY),
+            pd.Timestamp("2026-12-23", tz=NY),
+        ])
+        h = pd.DataFrame({
+            "Open": [730.0, 728.0, 731.0],
+            "High": [732.0, 729.0, 735.0],
+            "Low": [729.0, 724.0, 730.0],
+            "Close": [731.48, float("nan"), 734.44],
+            "Volume": [49_000_000, 42_000_000, 32_000_000],
+        }, index=dates)
+        # Only Dec 21 and Dec 23 in Cboe hist — NO Dec 22
+        cboe_hist = {
+            "data": [
+                {"date": "2026-12-21", "close": 731.48},
+                {"date": "2026-12-23", "close": 734.44},
+            ]
+        }
+        h2, notes = mon.repair_history_gaps("SPY", h, dt.date(2026, 12, 23), cboe_hist=cboe_hist)
+        self.assertEqual(len(notes), 1)
+        self.assertFalse(notes[0]["repaired"])
+        dec22 = [ix for ix in h2.index if ix.date() == dt.date(2026, 12, 22)][0]
+        self.assertTrue(math.isnan(float(h2.loc[dec22, "Close"])))
+
+    def test_multiple_nan_and_missing_rows_repaired_cleanly(self):
+        dates = pd.DatetimeIndex([
+            pd.Timestamp("2026-12-17", tz=NY),
+            pd.Timestamp("2026-12-18", tz=NY),
+            pd.Timestamp("2026-12-21", tz=NY),
+            pd.Timestamp("2026-12-23", tz=NY),
+        ])
+        h = pd.DataFrame({
+            "Open": [718.0, 726.0, 730.0, 731.0],
+            "High": [720.0, 728.0, 732.0, 735.0],
+            "Low": [717.0, 725.0, 729.0, 730.0],
+            "Close": [719.14, float("nan"), float("nan"), 734.44],
+            "Volume": [76_000_000, 100_000_000, 49_000_000, 32_000_000],
+        }, index=dates)
+        cboe_hist = {
+            "data": [
+                {"date": "2026-12-18", "open": 726.0, "high": 728.0, "low": 725.0, "close": 727.39, "volume": 101_000_000},
+                {"date": "2026-12-21", "open": 730.0, "high": 732.0, "low": 729.0, "close": 731.48, "volume": 49_968_900},
+                {"date": "2026-12-22", "open": 728.85, "high": 729.06, "low": 724.55, "close": 728.70, "volume": 40_170_356},
+            ]
+        }
+        h2, notes = mon.repair_history_gaps("SPY", h, dt.date(2026, 12, 23), cboe_hist=cboe_hist)
+        self.assertEqual(len(notes), 3)
+        self.assertTrue(all(n["repaired"] for n in notes))
+        self.assertEqual([n["session"] for n in notes], ["2026-12-18", "2026-12-21", "2026-12-22"])
+        self.assertEqual(len(h2), 5)
+        self.assertTrue(all(math.isfinite(float(v)) for v in h2["Close"]))
+
+    def test_early_close_intraday_bar_accepted_at_1255_et(self):
+        idx = pd.date_range("2026-12-24 09:30", "2026-12-24 12:55", freq="5min", tz=NY)
+        intra = pd.DataFrame({"Open": 734.0, "High": 736.0, "Low": 733.5, "Close": 735.25, "Volume": 1000}, index=idx)
+        bar = mon.intraday_session_bar(intra, dt.date(2026, 12, 24))
+        self.assertIsNotNone(bar)
+        self.assertAlmostEqual(bar["close"], 735.25, places=4)
+
+
 if __name__ == "__main__":
     unittest.main()

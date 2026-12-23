@@ -61,6 +61,115 @@ TP_MAX_VALUE_FRACTION = 0.70          # take profit at 70% of the spread's max v
 TP_EM_FRACTION = 0.5                  # ... or at 0.5 x expected move in our favor from entry, whichever comes first
 HARD_FLAT = (14, 55)
 SESSION_END = (15, 0)
+from zoneinfo import ZoneInfo
+NY = ZoneInfo("America/New_York")
+KNOWN_EARLY_CLOSES_ET: Dict[str, Tuple[int, int]] = {
+    "2026-11-27": (13, 0),
+    "2026-12-24": (13, 0),
+    "2027-11-26": (13, 0),
+}
+
+
+def _hm_fmt_12h(t: Tuple[int, int]) -> str:
+    h, m = t
+    ampm = "AM" if h < 12 else "PM"
+    h12 = h % 12 or 12
+    return f"{h12}:{m:02d} {ampm}"
+
+
+def _hm_offset(base: Tuple[int, int], delta_minutes: int) -> Tuple[int, int]:
+    total = max(0, base[0] * 60 + base[1] + delta_minutes)
+    return (total // 60, total % 60)
+
+
+def build_session_schedule(
+    session: date,
+    close_ct: Tuple[int, int] = SESSION_END,
+    open_ct: Tuple[int, int] = (8, 30),
+) -> dict:
+    """Session time cutoffs derived from exchange close in CT.
+    On a normal 15:00 CT close, every cutoff matches the legacy constants exactly
+    (14:30 no new risk, 14:45 0DTE flat, 14:49 exits in, 14:55 hard flat, 15:00 close, 15:10 hard stop).
+    On an early close (e.g. 12:00 CT on Dec 24), every cutoff shifts earlier by the same offsets
+    (11:30 no new risk, 11:45 0DTE flat, 11:49 exits in, 11:55 hard flat, 12:00 close, 12:10 hard stop)."""
+    no_new_risk = _hm_offset(close_ct, -30)
+    zero_dte_flat = _hm_offset(close_ct, -15)
+    exits_in = _hm_offset(close_ct, -11)
+    hard_flat = _hm_offset(close_ct, -5)
+    loop_hard_stop = _hm_offset(close_ct, 10)
+    afternoon = min(AFTERNOON, _hm_offset(close_ct, -120))
+    checkpoints = tuple(
+        c for c in CHECKPOINTS if tuple(int(x) for x in c.split(":")) <= no_new_risk
+    )
+    return {
+        "session": session.isoformat(),
+        "open_ct": open_ct,
+        "session_end": close_ct,
+        "is_early_close": close_ct < SESSION_END,
+        "no_new_risk": no_new_risk,
+        "zero_dte_flat": zero_dte_flat,
+        "exits_in": exits_in,
+        "hard_flat": hard_flat,
+        "loop_hard_stop": loop_hard_stop,
+        "afternoon": afternoon,
+        "checkpoints": checkpoints,
+    }
+
+
+def resolve_session_calendar(session: date, broker: Any = None) -> dict:
+    """Query Alpaca /v2/calendar for session open/close (ET -> CT).
+    Returns {is_trading_day, source, reason, schedule}. Falls back cleanly if broker is None or API errors."""
+    if broker is not None:
+        try:
+            rows = broker.request(
+                "GET",
+                "/v2/calendar",
+                params={"start": session.isoformat(), "end": session.isoformat()},
+            )
+            if isinstance(rows, list):
+                row = next((r for r in rows if isinstance(r, dict) and str(r.get("date") or "")[:10] == session.isoformat()), None)
+                if row is None:
+                    return {
+                        "is_trading_day": False,
+                        "source": "alpaca_calendar",
+                        "reason": f"{session.isoformat()} not in NYSE /v2/calendar (holiday or weekend)",
+                        "schedule": None,
+                    }
+                oh, om = (int(x) for x in str(row.get("open") or "09:30").split(":")[:2])
+                ch, cm = (int(x) for x in str(row.get("close") or "16:00").split(":")[:2])
+                open_ct_dt = datetime(session.year, session.month, session.day, oh, om, tzinfo=NY).astimezone(CT)
+                close_ct_dt = datetime(session.year, session.month, session.day, ch, cm, tzinfo=NY).astimezone(CT)
+                return {
+                    "is_trading_day": True,
+                    "source": "alpaca_calendar",
+                    "reason": "ok",
+                    "schedule": build_session_schedule(
+                        session,
+                        close_ct=(close_ct_dt.hour, close_ct_dt.minute),
+                        open_ct=(open_ct_dt.hour, open_ct_dt.minute),
+                    ),
+                }
+        except Exception:
+            pass
+    if session.weekday() >= 5 or (_V is not None and not _V.is_trading_day(session)):
+        return {
+            "is_trading_day": False,
+            "source": "fallback_calendar",
+            "reason": f"{session.isoformat()} is not an NYSE trading day",
+            "schedule": None,
+        }
+    ec_et = KNOWN_EARLY_CLOSES_ET.get(session.isoformat())
+    if ec_et is not None:
+        close_ct_dt = datetime(session.year, session.month, session.day, ec_et[0], ec_et[1], tzinfo=NY).astimezone(CT)
+        close_ct = (close_ct_dt.hour, close_ct_dt.minute)
+    else:
+        close_ct = SESSION_END
+    return {
+        "is_trading_day": True,
+        "source": "fallback_calendar",
+        "reason": "ok",
+        "schedule": build_session_schedule(session, close_ct=close_ct),
+    }
 PER_TICKET_CAP = 550.0
 PAIR_CAP = 825.0
 SINGLE_MAX_CONTRACTS = 3         # CEO Dec 20 paper authorization: 1-3 contracts max on single-leg plays
@@ -631,7 +740,8 @@ def exit_proceeds(pos: dict, exit_net: float, reason: str = "") -> float:
 class DailyPaperRunner:
     def __init__(self, session: date, data: Any, broker: Any, *, run_dir: Path, track_path: Path,
                  wake: Optional[Callable[[dict], dict]] = None, root: Path = ROOT, echo: bool = True,
-                 wait_fill_sec: float = 30.0, sleep: Callable[[float], None] = time.sleep, mode: str = "live"):
+                 wait_fill_sec: float = 30.0, sleep: Callable[[float], None] = time.sleep, mode: str = "live",
+                 session_close_ct: Optional[Tuple[int, int]] = None):
         self.session = session; self.data = data; self.broker = broker
         self.run_dir = Path(run_dir); self.run_dir.mkdir(parents=True, exist_ok=True)
         self.track_path = Path(track_path); self.root = Path(root); self.echo = echo
@@ -640,7 +750,8 @@ class DailyPaperRunner:
         self.state_path = self.run_dir / "state.json"
         self.log_path = self.run_dir / "log.jsonl"
         self.wake_fn = wake or self._wake_default
-        self.now = at(session, 8, 30)
+        self.sched = build_session_schedule(session, close_ct=session_close_ct or SESSION_END)
+        self.now = at(session, *self.sched["open_ct"])
         self.run_start_ts = 0.0
         self.ctx: Dict[str, dict] = {}
         self.st = self._load_state()
@@ -851,7 +962,7 @@ class DailyPaperRunner:
     # ------------------------------------------------------------ scoring
     def due_checkpoint(self, now: datetime) -> Optional[str]:
         """Latest checkpoint whose time has passed and that has not run (a late start runs only the latest one)."""
-        due = [c for c in CHECKPOINTS if hm(now) >= tuple(int(x) for x in c.split(":"))]
+        due = [c for c in self.sched["checkpoints"] if hm(now) >= tuple(int(x) for x in c.split(":"))]
         if not due or due[-1] in self.st["checkpoints_done"]:
             return None
         return due[-1]
@@ -882,6 +993,8 @@ class DailyPaperRunner:
         tg = G.time_gate(now, dte == 0)
         if not tg["ok"]:
             R.append(tg["reason"])
+        elif hm(now) >= self.sched["no_new_risk"]:
+            R.append(f"No new entries at/after {_hm_fmt_12h(self.sched['no_new_risk'])} CT (early close).")
         fo = G.fomc_blackout(now)
         if fo.get("blocked"):
             R.append(fo["reason"])
@@ -1298,7 +1411,7 @@ class DailyPaperRunner:
             k = cand["contract"]                         # the ticket as written is the reference, not our copy of it
             original.update(underlying=k["underlying"], expiry=k["expiry"], right=k["right"], strike=float(k["strike"]))
         proposed = self.identity_of(cand, proposed_plan or plan)
-        cutoff = at(self.session, *NO_NEW_RISK).timestamp()
+        cutoff = at(self.session, *self.sched["no_new_risk"]).timestamp()
         dec = TI.authorize_entry(tid=cid, original=original, proposed=proposed, evidence=evidence, now_ts=now.timestamp(),
                                  ledger=self.ledger, expire_ts=cutoff,
                                  min_bar_end_ts=max(cand.get("armed_ts") or 0, self.run_start_ts), log=self.log)
@@ -1315,6 +1428,9 @@ class DailyPaperRunner:
         tg = G.time_gate(now, plan["expiry"] == self.session.isoformat())
         if not tg["ok"]:
             self.log("ENTRY_REFUSED_TIME", cid=cid, reason=tg["reason"])
+            return None
+        if hm(now) >= self.sched["no_new_risk"]:
+            self.log("ENTRY_REFUSED_TIME", cid=cid, reason=f"no new entries at/after {_hm_fmt_12h(self.sched['no_new_risk'])} CT")
             return None
         if self.st["entries"] >= MAX_ENTRIES:
             self.log("ENTRY_REFUSED_CAP", cid=cid)
@@ -1530,14 +1646,14 @@ class DailyPaperRunner:
                 self.log("NO_PROGRESS_EXIT", cid=pos.get("cid"), minutes_since_entry=round((now.timestamp() - pos["filled_ts"]) / 60.0, 1),
                          limit_min=NO_PROGRESS_MIN)
                 return "no progress in 75 minutes"
-        if t >= HARD_FLAT:
-            return "hard flat 2:55 PM"
-        if t >= EXITS_IN:
-            return "exits in by 2:49 PM"
-        if pos.get("dte0") and t >= ZERO_DTE_FLAT:
-            return "same-day contract flat by 2:45 PM"
+        if t >= self.sched["hard_flat"]:
+            return f"hard flat {_hm_fmt_12h(self.sched['hard_flat'])}"
+        if t >= self.sched["exits_in"]:
+            return f"exits in by {_hm_fmt_12h(self.sched['exits_in'])}"
+        if pos.get("dte0") and t >= self.sched["zero_dte_flat"]:
+            return f"same-day contract flat by {_hm_fmt_12h(self.sched['zero_dte_flat'])}"
         if value is not None:                      # older profit protection, kept (it only ever exits earlier)
-            if t >= AFTERNOON and value >= TRAIL_TRIGGER * e:
+            if t >= self.sched["afternoon"] and value >= TRAIL_TRIGGER * e:
                 return "afternoon target (+50%)"
             if pos.get("be_armed") and value <= e:
                 return "breakeven stop after +50%"
@@ -1586,7 +1702,7 @@ class DailyPaperRunner:
         attempt = int(pos.get("exit_attempts") or 0) + 1
         exit_coid = _exit_coid(pos["cid"], attempt, now)
         if plan["structure"] == "vertical":
-            mkt = hm(now) >= EXITS_IN or int(pos.get("exit_attempts") or 0) >= 1 or value is None
+            mkt = hm(now) >= self.sched["exits_in"] or int(pos.get("exit_attempts") or 0) >= 1 or value is None
             cp = V.close_plan(plan, pos["qty"], live, None if mkt else value, exit_coid)
             if not cp.get("ok"):
                 if cp.get("code") == "NOT_OPEN":
@@ -1855,16 +1971,16 @@ class DailyPaperRunner:
             self._new_tickets(now)                      # tickets scored here are not "new" any more
             for sym, bars in new_bars.items():          # touches inside a checkpoint bar count as already seen
                 self._level_touches(sym, bars)
-        elif self.st["checkpoints_done"] and hm(now) < NO_NEW_RISK:
+        elif self.st["checkpoints_done"] and hm(now) < self.sched["no_new_risk"]:
             ev = self.detect_events(regime, new_bars, now)
             if ev:
                 scored = self.score(now, "event: " + "; ".join(ev[:3]), now.strftime("%H%M") + "_event", regime)
         self.manage_exits(now, new_bars, killed)
         self.manage_entries(now, new_bars, killed)
-        if hm(now) >= NO_NEW_RISK:
+        if hm(now) >= self.sched["no_new_risk"]:
             for cid, cand in list(self.st["armed"].items()):
                 if cand["source"] == "ticket":
-                    TI.expire_ticket(self.ledger, cid, "no trigger by 2:30 PM", self.log)
+                    TI.expire_ticket(self.ledger, cid, f"no trigger by {_hm_fmt_12h(self.sched['no_new_risk'])}", self.log)
                 self.st["armed"].pop(cid, None)
         self.save()
         return {"scored": scored, "new_bars": {k: len(v) for k, v in new_bars.items()}}
@@ -1963,11 +2079,14 @@ def run_live(args) -> int:
     import fcntl
     now = datetime.now(CT)
     session = now.date()
-    if now.weekday() >= 5 or (_V is not None and not _V.is_trading_day(session)):
-        print("not a trading day: nothing to do")
+    broker = PaperBroker()
+    cal = resolve_session_calendar(session, broker=broker)
+    if not cal["is_trading_day"]:
+        print(f"not a trading day ({cal['reason']}): nothing to do")
         return 0
-    if hm(now) >= (15, 0):
-        print("after the close: nothing to do")
+    sched = cal["schedule"]
+    if hm(now) >= sched["session_end"]:
+        print(f"after the close ({_hm_fmt_12h(sched['session_end'])} CT): nothing to do")
         return 0
     msg = engine_order_guard()
     if msg:
@@ -1985,16 +2104,24 @@ def run_live(args) -> int:
     if getattr(args, "no_tickets", False):
         # strategy modules only: Tactician tickets stay with the RTH engine (one execution path per ticket)
         data.tickets = lambda *a, **k: []
-    r = DailyPaperRunner(session, data, PaperBroker(), run_dir=run_dir,
-                         track_path=ROOT / "pod" / "track_record" / "trades.jsonl", mode="live")
-    while hm(datetime.now(CT)) < (8, 30):
+    r = DailyPaperRunner(session, data, broker, run_dir=run_dir,
+                         track_path=ROOT / "pod" / "track_record" / "trades.jsonl", mode="live",
+                         session_close_ct=sched["session_end"])
+    while hm(datetime.now(CT)) < sched["open_ct"]:
         time.sleep(15)
     r.start(datetime.now(CT))
+    if sched["is_early_close"]:
+        r.log("EARLY_CLOSE_SCHEDULE", close_ct=f"{sched['session_end'][0]:02d}:{sched['session_end'][1]:02d}",
+              no_new_risk=f"{sched['no_new_risk'][0]:02d}:{sched['no_new_risk'][1]:02d}",
+              zero_dte_flat=f"{sched['zero_dte_flat'][0]:02d}:{sched['zero_dte_flat'][1]:02d}",
+              exits_in=f"{sched['exits_in'][0]:02d}:{sched['exits_in'][1]:02d}",
+              hard_flat=f"{sched['hard_flat'][0]:02d}:{sched['hard_flat'][1]:02d}",
+              source=cal["source"])
     while True:
         now = datetime.now(CT)
-        if hm(now) >= SESSION_END and not r.st["positions"]:
+        if hm(now) >= sched["session_end"] and not r.st["positions"]:
             break
-        if hm(now) >= (15, 10):
+        if hm(now) >= sched["loop_hard_stop"]:
             break
         try:
             r.tick(now)

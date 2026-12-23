@@ -49,8 +49,10 @@ import pandas as pd
 try:
     from zoneinfo import ZoneInfo
     CT = ZoneInfo("America/Chicago")
+    NY = ZoneInfo("America/New_York")
 except Exception:  # pragma: no cover
     CT = timezone(timedelta(hours=-6))
+    NY = timezone(timedelta(hours=-5))
 
 # Ensure sibling scripts are importable (for _reduce_only)
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -229,13 +231,20 @@ class AlpacaPaperClient:
     ) -> Any:
         return self._request(self.data_url, method, path, params=params)
 
-    def get_calendar(self, start: date, end: date) -> List[date]:
+    def get_calendar_entries(self, start: date, end: date) -> List[Dict[str, Any]]:
         rows = self.paper_request(
             "GET",
             "/v2/calendar",
             params={"start": start.isoformat(), "end": end.isoformat()},
         )
+        return sorted([r for r in (rows or []) if isinstance(r, dict) and r.get("date")], key=lambda r: str(r["date"]))
+
+    def get_calendar(self, start: date, end: date) -> List[date]:
+        rows = self.get_calendar_entries(start, end)
         return sorted(date.fromisoformat(r["date"]) for r in rows if r.get("date"))
+
+    def get_clock(self) -> Dict[str, Any]:
+        return self.paper_request("GET", "/v2/clock")
 
     def get_daily_bars(
         self,
@@ -1270,11 +1279,142 @@ def sync_to_shared_repo(
 # ---------------------------------------------------------------------------
 # Pretty Terminal Report
 # ---------------------------------------------------------------------------
+def parse_session_window(
+    calendar_entries: Sequence[Dict[str, Any]],
+    as_of_date: date,
+) -> Optional[Dict[str, Any]]:
+    """Parse /v2/calendar open/close for as_of_date (America/New_York -> America/Chicago).
+    Returns None when as_of_date is not an NYSE trading day (holiday or weekend)."""
+    target = as_of_date.isoformat()
+    row = next((r for r in (calendar_entries or []) if str(r.get("date") or "")[:10] == target), None)
+    if row is None:
+        return None
+    open_et_s = str(row.get("open") or "09:30").strip()
+    close_et_s = str(row.get("close") or "16:00").strip()
+    oh, om = (int(x) for x in open_et_s.split(":")[:2])
+    ch, cm = (int(x) for x in close_et_s.split(":")[:2])
+    open_dt_ny = datetime(as_of_date.year, as_of_date.month, as_of_date.day, oh, om, tzinfo=NY)
+    close_dt_ny = datetime(as_of_date.year, as_of_date.month, as_of_date.day, ch, cm, tzinfo=NY)
+    open_dt_ct = open_dt_ny.astimezone(CT)
+    close_dt_ct = close_dt_ny.astimezone(CT)
+    is_early_close = (ch, cm) < (16, 0)
+    return {
+        "date": target,
+        "open_et": f"{oh:02d}:{om:02d}",
+        "close_et": f"{ch:02d}:{cm:02d}",
+        "session_open_ct": open_dt_ct.strftime("%H:%M"),
+        "session_close_ct": close_dt_ct.strftime("%H:%M"),
+        "open_dt_ct": open_dt_ct,
+        "close_dt_ct": close_dt_ct,
+        "is_early_close": is_early_close,
+    }
+
+
+def _parse_clock_ct(clock: Optional[Dict[str, Any]]) -> Optional[datetime]:
+    ts = (clock or {}).get("timestamp")
+    if not ts:
+        return None
+    try:
+        s = str(ts).replace("Z", "+00:00")
+        return datetime.fromisoformat(s).astimezone(CT)
+    except Exception:
+        return None
+
+
+def check_market_session_guard(
+    as_of_date: date,
+    calendar_entries: Optional[Sequence[Dict[str, Any]]],
+    execute: bool,
+    now_ct: Optional[datetime] = None,
+    clock: Optional[Dict[str, Any]] = None,
+    calendar_error: Optional[str] = None,
+    clock_error: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Holiday and early-close safety guard for P3 runner.
+    Fail-closed on holidays, closed market, after early-close, or calendar/clock errors on --execute."""
+    base = {
+        "allowed": False,
+        "status": "skipped_market_closed",
+        "is_trading_day": False,
+        "session_open_ct": None,
+        "session_close_ct": None,
+        "is_early_close": False,
+        "reason": None,
+    }
+    if calendar_error:
+        return dict(base, status="skipped_calendar_error", reason=f"Alpaca /v2/calendar error: {calendar_error}")
+    win = parse_session_window(calendar_entries or [], as_of_date)
+    if win is None:
+        return dict(
+            base,
+            status="skipped_market_closed_holiday",
+            is_trading_day=False,
+            reason=f"{as_of_date.isoformat()} is not an NYSE trading day (holiday or weekend)",
+        )
+    base.update(
+        is_trading_day=True,
+        session_open_ct=win["session_open_ct"],
+        session_close_ct=win["session_close_ct"],
+        is_early_close=win["is_early_close"],
+    )
+    if not execute:
+        return dict(base, allowed=True, status="ok", reason="dry_run_trading_day")
+    if clock_error:
+        return dict(base, status="skipped_clock_error", reason=f"Alpaca /v2/clock error: {clock_error}")
+    if not isinstance(clock, dict):
+        return dict(base, status="skipped_clock_error", reason="Alpaca /v2/clock returned empty/invalid payload")
+    now = now_ct if now_ct is not None else (_parse_clock_ct(clock) or datetime.now(CT))
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=CT)
+    else:
+        now = now.astimezone(CT)
+    if now.date() != as_of_date:
+        return dict(
+            base,
+            status="skipped_market_closed",
+            reason=f"Current date ({now.date().isoformat()}) does not match target session ({as_of_date.isoformat()})",
+        )
+    if now < win["open_dt_ct"]:
+        return dict(
+            base,
+            status="skipped_before_open",
+            reason=f"Current time {now.strftime('%H:%M')} CT is before session open {win['session_open_ct']} CT",
+        )
+    if now >= win["close_dt_ct"]:
+        st = "skipped_after_early_close" if win["is_early_close"] else "skipped_market_closed"
+        return dict(
+            base,
+            status=st,
+            reason=(
+                f"Current time {now.strftime('%H:%M')} CT is at/after "
+                f"{'early ' if win['is_early_close'] else ''}close {win['session_close_ct']} CT"
+            ),
+        )
+    if not bool(clock.get("is_open")):
+        return dict(
+            base,
+            status="skipped_market_closed",
+            reason="Alpaca /v2/clock reports market is closed (is_open=false)",
+        )
+    return dict(base, allowed=True, status="ok", reason="market_open_within_session")
+
+
 def format_report(run_result: Dict[str, Any]) -> str:
-    ev = run_result["evaluation"]
+    ev = run_result.get("evaluation")
+    open_s = run_result.get("session_open_ct") or "n/a"
+    close_s = run_result.get("session_close_ct") or "n/a"
+    early_s = " (EARLY CLOSE)" if run_result.get("is_early_close") else ""
     lines = [
         "=== G-HYP-02 (P3) Three-ETF Pullback Paper Runner ===",
-        f"Mode: {run_result['mode']} | Session: {run_result['session_date']} | Run CT: {run_result['timestamp_ct']}",
+        f"Mode: {run_result['mode']} | Status: {run_result.get('status', 'ok')} | Session: {run_result['session_date']} ({open_s}-{close_s} CT{early_s}) | Run CT: {run_result['timestamp_ct']}",
+        f"Kill flag set: {run_result['kill_flag_set']} | Orders submitted: {run_result['orders_submitted']}",
+    ]
+    if ev is None:
+        lines.append(f"Skipped: {run_result.get('skip_reason') or run_result.get('status')}")
+        return "\n".join(lines)
+    lines = [
+        "=== G-HYP-02 (P3) Three-ETF Pullback Paper Runner ===",
+        f"Mode: {run_result['mode']} | Status: {run_result.get('status', 'ok')} | Session: {run_result['session_date']} ({open_s}-{close_s} CT{early_s}) | Run CT: {run_result['timestamp_ct']}",
         f"Kill flag set: {run_result['kill_flag_set']} | Orders submitted: {run_result['orders_submitted']}",
         "",
         "--- Daily Bars Summary ---",
@@ -1391,7 +1531,54 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
     start_date = as_of_date - timedelta(days=DEFAULT_LOOKBACK_DAYS)
     cal_end = date(as_of_date.year + (1 if as_of_date.month == 12 else 0), (as_of_date.month % 12) + 1, 28)
 
-    calendar_dates = client.get_calendar(start_date, cal_end)
+    calendar_entries: Optional[List[Dict[str, Any]]] = None
+    calendar_error: Optional[str] = None
+    try:
+        calendar_entries = client.get_calendar_entries(start_date, cal_end)
+    except Exception as exc:
+        calendar_error = str(exc)[:200]
+
+    clock_data: Optional[Dict[str, Any]] = None
+    clock_error: Optional[str] = None
+    if args.execute and calendar_error is None:
+        try:
+            clock_data = client.get_clock()
+        except Exception as exc:
+            clock_error = str(exc)[:200]
+
+    guard = check_market_session_guard(
+        as_of_date=as_of_date,
+        calendar_entries=calendar_entries,
+        execute=bool(args.execute),
+        now_ct=datetime.now(CT),
+        clock=clock_data,
+        calendar_error=calendar_error,
+        clock_error=clock_error,
+    )
+
+    if not guard["allowed"]:
+        killed = RO.is_killed([run_dir], root=root)
+        result = {
+            "status": guard["status"],
+            "mode": "execute_skipped" if args.execute else "dry_run_skipped",
+            "timestamp_ct": datetime.now(CT).isoformat(timespec="seconds"),
+            "session_date": as_of_date.isoformat(),
+            "session_open_ct": guard["session_open_ct"],
+            "session_close_ct": guard["session_close_ct"],
+            "is_early_close": guard["is_early_close"],
+            "kill_flag_set": bool(killed),
+            "orders_submitted": 0,
+            "skip_reason": guard["reason"],
+            "actions": [{"action": guard["status"].upper(), "reason": guard["reason"]}],
+            "evaluation": None,
+        }
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(format_report(result))
+        return 0
+
+    calendar_dates = sorted(date.fromisoformat(r["date"]) for r in (calendar_entries or []) if r.get("date"))
     snapshots = client.get_snapshots(UNIVERSE, feed=args.feed)
 
     bars_by_sym: Dict[str, pd.DataFrame] = {}
@@ -1415,6 +1602,10 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         root=root,
         execute=bool(args.execute),
     )
+    result["status"] = guard["status"]
+    result["session_open_ct"] = guard["session_open_ct"]
+    result["session_close_ct"] = guard["session_close_ct"]
+    result["is_early_close"] = guard["is_early_close"]
 
     if args.sync_shared:
         sync_info = sync_to_shared_repo(

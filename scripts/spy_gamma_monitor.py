@@ -69,6 +69,21 @@ def metrics(h,asof):
 # timestamp is dated on that session and stamped at/after its close; otherwise leave the row alone
 # (fail closed: metrics stays 'stale', exit rc 2).
 REPAIR_MIN_STAMP=dt.time(15,59)
+NYSE_EARLY_CLOSES={
+    2026:{'2026-11-27','2026-12-24'},
+    2027:{'2027-11-26'},
+}
+CBOE_VIX_HISTORY_CSVS={
+    '^VIX':'https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv',
+    '^VVIX':'https://cdn.cboe.com/api/global/us_indices/daily_prices/VVIX_History.csv',
+    '^VIX9D':'https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX9D_History.csv',
+    '^VIX3M':'https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX3M_History.csv',
+}
+def is_nyse_early_close(d):
+    return d.isoformat() in NYSE_EARLY_CLOSES.get(d.year,set())
+
+def repair_min_stamp_for(session):
+    return dt.time(12,59) if is_nyse_early_close(session) else REPAIR_MIN_STAMP
 def _stamp_ny(v,naive_tz=NY):
     if v in (None,'','None'):return None
     try:
@@ -96,28 +111,163 @@ def previous_session(d):
 def yahoo_meta_close(meta,session):
     """Yahoo regularMarketPrice only when regularMarketTime is dated ON the session at/after the close."""
     meta=meta or {};px=_finite_pos(meta.get('regularMarketPrice'));t=_stamp_ny(meta.get('regularMarketTime'))
-    if px is None or t is None or t.date()!=session or t.time()<REPAIR_MIN_STAMP:return None
+    if px is None or t is None or t.date()!=session or t.time()<repair_min_stamp_for(session):return None
     return {'close':px,'stamp':t.isoformat()}
 
 def cboe_quote_close(q,session):
     """Cboe delayed quote 'close' only when last_trade_time is dated ON the session at/after the close."""
     d=(q or {}).get('data') or {}
     px=_finite_pos(d.get('close'));t=_stamp_ny(d.get('last_trade_time'),NY)
-    if px is None or t is None or t.date()!=session or t.time()<REPAIR_MIN_STAMP:return None
+    if px is None or t is None or t.date()!=session or t.time()<repair_min_stamp_for(session):return None
     ohl={k:_finite_pos(d.get(k)) for k in ('open','high','low')}
     return dict({'close':px,'stamp':t.isoformat()},**ohl)
 
 def intraday_session_bar(intra,session):
-    """Aggregate of regular-hours intraday bars dated ON the session; accepted only if the last bar is at/after 15:55 ET."""
+    """Aggregate of regular-hours intraday bars dated ON the session; accepted only if the last bar is at/after 15:55 ET (12:55 ET on early close)."""
     if intra is None or getattr(intra,'empty',True):return None
     try:
         idx=_ny_index(intra);b=intra.copy();b.index=idx
-        b=b[(b.index.date==session)&(b.index.time>=dt.time(9,30))&(b.index.time<dt.time(16,0))].dropna(subset=['Close'])
-        if b.empty or b.index[-1].time()<dt.time(15,55):return None
+        end_t=dt.time(13,0) if is_nyse_early_close(session) else dt.time(16,0)
+        min_t=dt.time(12,55) if is_nyse_early_close(session) else dt.time(15,55)
+        b=b[(b.index.date==session)&(b.index.time>=dt.time(9,30))&(b.index.time<end_t)].dropna(subset=['Close'])
+        if b.empty or b.index[-1].time()<min_t:return None
         px=_finite_pos(b.Close.iloc[-1])
         if px is None:return None
-        return {'close':px,'stamp':b.index[-1].isoformat(),'open':_finite_pos(b.Open.iloc[0]),'high':_finite_pos(b.High.max()),'low':_finite_pos(b.Low.min())}
+        vol=float(b.Volume.sum()) if 'Volume' in b.columns else None
+        return {'close':px,'stamp':b.index[-1].isoformat(),'open':_finite_pos(b.Open.iloc[0]),'high':_finite_pos(b.High.max()),'low':_finite_pos(b.Low.min()),
+                'volume':int(round(vol)) if vol is not None and math.isfinite(vol) and vol>0 else None}
     except Exception:return None
+
+def cboe_historical_bars(chart_json):
+    """Parse Cboe charts/historical/{SYM}.json into {dt.date: {close, open, high, low, volume, stamp}}."""
+    out={}
+    if not isinstance(chart_json,dict):return out
+    for row in (chart_json.get('data') or []):
+        ds=row.get('date')
+        if not ds:continue
+        try:d=dt.date.fromisoformat(str(ds)[:10])
+        except Exception:continue
+        px=_finite_pos(row.get('close'))
+        if px is None:continue
+        vol=None
+        try:
+            v=float(row.get('volume'))
+            if math.isfinite(v) and v>=0:vol=int(round(v))
+        except Exception:vol=None
+        out[d]={'close':px,'open':_finite_pos(row.get('open')),'high':_finite_pos(row.get('high')),
+                'low':_finite_pos(row.get('low')),'volume':vol,'stamp':d.isoformat()}
+    return out
+
+def cboe_vix_csv_bars(csv_text):
+    """Parse Cboe VIX-family daily history CSV (MM/DD/YYYY) into {dt.date: {close, open, high, low, stamp}}."""
+    out={}
+    if not csv_text:return out
+    lines=[ln.strip() for ln in str(csv_text).splitlines() if ln.strip()]
+    if len(lines)<2:return out
+    hdr=[h.strip().upper() for h in lines[0].split(',')]
+    try:i_date=hdr.index('DATE')
+    except ValueError:return out
+    i_close=hdr.index('CLOSE') if 'CLOSE' in hdr else (len(hdr)-1)
+    i_open=hdr.index('OPEN') if 'OPEN' in hdr else None
+    i_high=hdr.index('HIGH') if 'HIGH' in hdr else None
+    i_low=hdr.index('LOW') if 'LOW' in hdr else None
+    for ln in lines[1:]:
+        parts=[p.strip() for p in ln.split(',')]
+        if len(parts)<=max(i_date,i_close):continue
+        try:d=dt.datetime.strptime(parts[i_date],'%m/%d/%Y').date()
+        except Exception:
+            try:d=dt.date.fromisoformat(parts[i_date][:10])
+            except Exception:continue
+        px=_finite_pos(parts[i_close])
+        if px is None:continue
+        out[d]={'close':px,'open':_finite_pos(parts[i_open]) if i_open is not None and len(parts)>i_open else None,
+                'high':_finite_pos(parts[i_high]) if i_high is not None and len(parts)>i_high else None,
+                'low':_finite_pos(parts[i_low]) if i_low is not None and len(parts)>i_low else None,'stamp':d.isoformat()}
+    return out
+
+def find_history_gaps(h,asof,lookback_days=45):
+    """Return sorted list of (session_date, problem) strictly prior to asof that have Close=NaN or are missing NYSE sessions."""
+    if h is None or getattr(h,'empty',True):return []
+    gaps={}
+    dates_present=set()
+    for i,d in enumerate(h.index.date):
+        if d>=asof:continue
+        dates_present.add(d)
+        if _finite_pos(h.Close.iloc[i]) is None:
+            gaps[d]='nan_close'
+    if not dates_present:return sorted(gaps.items())
+    first_d=min(dates_present)
+    start_d=max(first_d,asof-dt.timedelta(days=lookback_days))
+    cur=start_d
+    while cur<asof:
+        if is_nyse_session(cur) is True and cur not in dates_present and cur not in gaps:
+            gaps[cur]='missing_row'
+        cur+=dt.timedelta(days=1)
+    return sorted(gaps.items())
+
+def repair_history_gaps(sym,h,asof,lookback_days=45,cboe_hist=None,vix_csv=None,intraday=None):
+    """Repair historical (< asof) NaN-Close rows and missing recent NYSE sessions using strict exact-date verified sources."""
+    if h is None or getattr(h,'empty',True) or sym.endswith('=F'):return h,[]
+    gaps=find_history_gaps(h,asof,lookback_days=lookback_days)
+    if not gaps:return h,[]
+    cboe_map=cboe_historical_bars(cboe_hist) if isinstance(cboe_hist,dict) else (cboe_hist or {})
+    csv_map=cboe_vix_csv_bars(vix_csv) if isinstance(vix_csv,str) else (vix_csv or {})
+    h=h.copy();notes=[]
+    for d,problem in gaps:
+        cands=[]
+        ch=cboe_map.get(d)
+        if ch and _finite_pos(ch.get('close')) is not None:
+            cands.append(('cboe_historical_chart_on_session',ch))
+        vc=csv_map.get(d)
+        if vc and _finite_pos(vc.get('close')) is not None:
+            cands.append(('cboe_vix_history_csv_on_session',vc))
+        ib=intraday_session_bar(intraday,d)
+        if ib:
+            cands.append(('yahoo_intraday_last_regular_bar_on_session',ib))
+        if not cands:
+            notes.append({'symbol':sym,'session':d.isoformat(),'problem':problem,'scope':'historical_lookback',
+                          'repaired':False,'reason':'no verified historical source dated on the session'})
+            continue
+        src,val=cands[0]
+        note={'symbol':sym,'session':d.isoformat(),'problem':problem,'scope':'historical_lookback',
+              'repaired':True,'close':val['close'],'close_source':src,'source_stamp':val.get('stamp',d.isoformat()),
+              'crosschecks':[{'source':s,'close':v['close']} for s,v in cands[1:]]}
+        disagree=[c for c in note['crosschecks'] if abs(c['close']/val['close']-1)>0.002]
+        if disagree:note['crosscheck_disagreement_over_0.2pct']=True
+        rows=[i for i,x in enumerate(h.index.date) if x==d]
+        if rows:
+            ix=h.index[rows[-1]]
+        else:
+            tz=h.index.tz;ix=pd.Timestamp(dt.datetime.combine(d,dt.time(0)))
+            ix=ix.tz_localize(tz) if tz is not None else ix
+            for col in ['Open','High','Low','Close','Adj Close']:
+                if col in h.columns:h.loc[ix,col]=float('nan')
+            if 'Volume' in h.columns:h.loc[ix,'Volume']=0
+        h.loc[ix,'Close']=val['close']
+        if 'Adj Close' in h.columns and (_finite_pos(h.loc[ix,'Adj Close']) is None):
+            h.loc[ix,'Adj Close']=val['close']
+        for col,k in [('Open','open'),('High','high'),('Low','low')]:
+            if col in h.columns and _finite_pos(h.loc[ix,col]) is None:
+                v_ohl=val.get(k)
+                if v_ohl is None:
+                    for _,cv in cands[1:]:
+                        if cv.get(k) is not None:v_ohl=cv[k];break
+                if v_ohl is not None:h.loc[ix,col]=v_ohl
+        if 'Volume' in h.columns:
+            cur_vol=None
+            try:
+                v0=float(h.loc[ix,'Volume'])
+                if math.isfinite(v0) and v0>0:cur_vol=v0
+            except Exception:cur_vol=None
+            if cur_vol is None:
+                v_new=val.get('volume')
+                if v_new is None:
+                    for _,cv in cands[1:]:
+                        if cv.get('volume') is not None:v_new=cv['volume'];break
+                if v_new is not None:h.loc[ix,'Volume']=v_new
+        notes.append(note)
+    h=h.sort_index()
+    return h,notes
 
 def repair_completed_close(sym,h,meta,session,cboe_quote=None,intraday=None):
     """Return (history, note|None). note records what was repaired and from which verified source."""
@@ -556,6 +706,46 @@ def main():
         if s_.endswith('=F'):continue
         h_,meta_,intra_=ys[s_]
         if h_ is None or getattr(h_,'empty',True):continue
+        # Step A: Repair historical (< asof) NaN-Close rows and missing recent NYSE sessions (e.g. Yahoo Dec 22 gap)
+        hist_gaps_=find_history_gaps(h_,asof)
+        ib_=intra_
+        if hist_gaps_:
+            cboe_sym_=s_.replace('^','_')
+            ch_json_=soxx_hist if s_=='SOXX' else None
+            ch_path_=directory/('charts_historical_'+cboe_sym_+'.json')
+            if ch_json_ is None:
+                if not a.offline:
+                    try:
+                        rr_=cboe_request(BASE+'charts/historical/'+cboe_sym_+'.json')
+                        if rr_.status_code==200:
+                            ch_json_=rr_.json();ch_path_.write_text(json.dumps(ch_json_))
+                    except Exception:ch_json_=None
+                else:
+                    try:ch_json_=json.loads(ch_path_.read_text()) if ch_path_.exists() else None
+                    except Exception:ch_json_=None
+            vix_csv_=None
+            if s_ in CBOE_VIX_HISTORY_CSVS:
+                vc_path_=directory/('cboe_csv_'+cboe_sym_+'.csv')
+                if not a.offline:
+                    try:
+                        rr_=cboe_request(CBOE_VIX_HISTORY_CSVS[s_])
+                        if rr_.status_code==200:
+                            vix_csv_=rr_.text;vc_path_.write_text(vix_csv_)
+                    except Exception:vix_csv_=None
+                else:
+                    try:vix_csv_=vc_path_.read_text() if vc_path_.exists() else None
+                    except Exception:vix_csv_=None
+            # Only fetch 5m intraday fallback if Cboe historical/CSV doesn't cover all gaps (e.g. ^BKX, ^SOX)
+            cboe_dates_=set(cboe_historical_bars(ch_json_).keys())|set(cboe_vix_csv_bars(vix_csv_).keys())
+            need_intra_=any(d not in cboe_dates_ for d,_ in hist_gaps_)
+            if need_intra_ and ib_ is None and not a.offline:
+                try:ib_=yf.Ticker(s_).history(period='5d',interval='5m',prepost=False,timeout=20)
+                except Exception as e:errors.append({'source':'yfinance 5m historical repair','symbol':s_,'error':str(e)});ib_=None
+            h_,hnotes_=repair_history_gaps(s_,h_,asof,cboe_hist=ch_json_,vix_csv=vix_csv_,intraday=ib_)
+            if hnotes_:
+                bar_repairs.extend(hnotes_)
+                if any(n.get('repaired') for n in hnotes_):ys[s_]=(h_,meta_,intra_)
+        # Step B: Repair latest expected completed session (asof) if NaN or missing (strict fail-closed)
         idx_=[i for i,d in enumerate(h_.index.date) if d==asof]
         if idx_ and _finite_pos(h_.Close.iloc[idx_[-1]]) is not None:continue
         cq_=None
@@ -568,7 +758,6 @@ def main():
         else:
             try:cq_=json.loads(cp_.read_text()) if cp_.exists() else None
             except Exception:cq_=None
-        ib_=intra_
         if ib_ is None and not a.offline:
             try:ib_=yf.Ticker(s_).history(period='5d',interval='5m',prepost=False,timeout=20)
             except Exception as e:errors.append({'source':'yfinance 5m bar repair','symbol':s_,'error':str(e)});ib_=None

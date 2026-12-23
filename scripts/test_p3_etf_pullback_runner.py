@@ -6,7 +6,7 @@ import json
 import sys
 import tempfile
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -384,6 +384,105 @@ class TestExecutionIdempotencyAndSanitization(unittest.TestCase):
         ):
             hits = P3.scan_for_forbidden_content(bad_sample)
             self.assertTrue(len(hits) > 0, f"Sanitizer should catch: {bad_sample}")
+
+
+class TestHolidayAndEarlyCloseGuards(unittest.TestCase):
+    CAL_DEC = [
+        {"date": "2026-12-23", "open": "09:30", "close": "16:00"},
+        {"date": "2026-12-24", "open": "09:30", "close": "13:00"},
+        {"date": "2026-12-28", "open": "09:30", "close": "16:00"},
+    ]
+
+    def test_dec25_holiday_skips_with_zero_orders(self):
+        for execute in (False, True):
+            g = P3.check_market_session_guard(
+                as_of_date=date(2026, 12, 25),
+                calendar_entries=self.CAL_DEC,
+                execute=execute,
+                now_ct=datetime(2026, 12, 25, 14, 52, tzinfo=P3.CT),
+                clock={"is_open": False, "timestamp": "2026-12-25T15:52:00-05:00"},
+            )
+            self.assertFalse(g["allowed"])
+            self.assertEqual(g["status"], "skipped_market_closed_holiday")
+            self.assertFalse(g["is_trading_day"])
+
+    def test_dec24_early_close_window_parsed_and_allowed_at_1152_ct(self):
+        g = P3.check_market_session_guard(
+            as_of_date=date(2026, 12, 24),
+            calendar_entries=self.CAL_DEC,
+            execute=True,
+            now_ct=datetime(2026, 12, 24, 11, 52, tzinfo=P3.CT),
+            clock={"is_open": True, "timestamp": "2026-12-24T12:52:00-05:00"},
+        )
+        self.assertTrue(g["allowed"])
+        self.assertEqual(g["status"], "ok")
+        self.assertTrue(g["is_early_close"])
+        self.assertEqual(g["session_open_ct"], "08:30")
+        self.assertEqual(g["session_close_ct"], "12:00")
+
+    def test_dec24_early_close_skips_at_1200_ct_and_1452_ct(self):
+        for hh, mm in ((12, 0), (14, 52)):
+            g = P3.check_market_session_guard(
+                as_of_date=date(2026, 12, 24),
+                calendar_entries=self.CAL_DEC,
+                execute=True,
+                now_ct=datetime(2026, 12, 24, hh, mm, tzinfo=P3.CT),
+                clock={"is_open": True, "timestamp": f"2026-12-24T{hh+1:02d}:{mm:02d}:00-05:00"},
+            )
+            self.assertFalse(g["allowed"])
+            self.assertEqual(g["status"], "skipped_after_early_close")
+            self.assertTrue(g["is_early_close"])
+
+    def test_normal_day_allowed_at_1452_ct(self):
+        g = P3.check_market_session_guard(
+            as_of_date=date(2026, 12, 23),
+            calendar_entries=self.CAL_DEC,
+            execute=True,
+            now_ct=datetime(2026, 12, 23, 14, 52, tzinfo=P3.CT),
+            clock={"is_open": True, "timestamp": "2026-12-23T15:52:00-05:00"},
+        )
+        self.assertTrue(g["allowed"])
+        self.assertFalse(g["is_early_close"])
+        self.assertEqual(g["session_close_ct"], "15:00")
+
+    def test_clock_closed_or_api_errors_fail_closed_on_execute(self):
+        g_closed = P3.check_market_session_guard(
+            as_of_date=date(2026, 12, 24),
+            calendar_entries=self.CAL_DEC,
+            execute=True,
+            now_ct=datetime(2026, 12, 24, 11, 52, tzinfo=P3.CT),
+            clock={"is_open": False, "timestamp": "2026-12-24T12:52:00-05:00"},
+        )
+        self.assertFalse(g_closed["allowed"])
+        self.assertEqual(g_closed["status"], "skipped_market_closed")
+
+        g_cal_err = P3.check_market_session_guard(
+            as_of_date=date(2026, 12, 24),
+            calendar_entries=None,
+            execute=True,
+            calendar_error="HTTP 503",
+        )
+        self.assertFalse(g_cal_err["allowed"])
+        self.assertEqual(g_cal_err["status"], "skipped_calendar_error")
+
+        g_clk_err = P3.check_market_session_guard(
+            as_of_date=date(2026, 12, 24),
+            calendar_entries=self.CAL_DEC,
+            execute=True,
+            clock_error="timeout",
+        )
+        self.assertFalse(g_clk_err["allowed"])
+        self.assertEqual(g_clk_err["status"], "skipped_clock_error")
+
+    def test_dry_run_dec24_reports_early_close_metadata(self):
+        g = P3.check_market_session_guard(
+            as_of_date=date(2026, 12, 24),
+            calendar_entries=self.CAL_DEC,
+            execute=False,
+        )
+        self.assertTrue(g["allowed"])
+        self.assertTrue(g["is_early_close"])
+        self.assertEqual(g["session_close_ct"], "12:00")
 
 
 if __name__ == "__main__":
