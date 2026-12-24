@@ -1114,7 +1114,11 @@ def live_unlock_check_after_push():
     Never blocks, never raises, never prints secrets."""
     try:
         import importlib.util as _ilu
-        _hp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_vault_unlock_hook.py")
+        # Look beside this file first (scripts/ or a worktree), then in the repo's scripts/ dir, so the
+        # standalone copy /workspace/sync_github_archive.py finds /workspace/horsey/scripts/_vault_unlock_hook.py.
+        _cands = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "_vault_unlock_hook.py"),
+                  os.path.join(REPO_DIR, "scripts", "_vault_unlock_hook.py")]
+        _hp = next((c for c in _cands if os.path.isfile(c)), _cands[0])
         _spec = _ilu.spec_from_file_location("_vault_unlock_hook", _hp)
         _hook = _ilu.module_from_spec(_spec); _spec.loader.exec_module(_hook)
         res = _hook.schedule_after_push(REPO_DIR, "sync_github_archive")

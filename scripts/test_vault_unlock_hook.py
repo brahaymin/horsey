@@ -184,6 +184,73 @@ class ArchiveSyncPath(Base):
         os.environ["HORSEY_UNLOCK_HOOK_TEST_RAISE"] = "1"
         sga.live_unlock_check_after_push()  # must not raise
 
+    # --- Dec 24 2026: standalone copy /workspace/sync_github_archive.py has no sibling hook file ---
+    def _standalone_copy(self, with_sibling_hook=False):
+        d = self.tmp / "standalone_ws"
+        d.mkdir()
+        shutil.copyfile(HERE / "sync_github_archive.py", d / "sync_github_archive.py")
+        if with_sibling_hook:
+            shutil.copyfile(HERE / "_vault_unlock_hook.py", d / "_vault_unlock_hook.py")
+        self.assertFalse((d / "_vault_unlock_hook.py").exists() and not with_sibling_hook)
+        return load("_sga_standalone_t", d / "sync_github_archive.py")
+
+    def _repo_with_hook(self):
+        repo = self.tmp / "fake_repo"
+        (repo / "scripts").mkdir(parents=True)
+        shutil.copyfile(HERE / "_vault_unlock_hook.py", repo / "scripts" / "_vault_unlock_hook.py")
+        return repo
+
+    def _run_loader(self, mod, repo):
+        import io, contextlib
+        os.environ["HORSEY_UNLOCK_HOOK_TEST_RECORD"] = str(self.record)
+        old = mod.REPO_DIR
+        buf = io.StringIO()
+        try:
+            mod.REPO_DIR = str(repo)
+            with contextlib.redirect_stdout(buf):
+                mod.live_unlock_check_after_push()
+        finally:
+            mod.REPO_DIR = old
+        return buf.getvalue()
+
+    def test_standalone_copy_falls_back_to_repo_hook(self):
+        mod = self._standalone_copy()
+        repo = self._repo_with_hook()
+        out = self._run_loader(mod, repo)
+        self.assertNotIn("LIVE_UNLOCK_CHECK_FAILED_TO_START", out)
+        self.assertIn("test record", out)
+        recs = self.records()
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["source"], "sync_github_archive")
+        self.assertEqual(recs[0]["repo"], str(repo))
+
+    def test_standalone_copy_old_behaviour_reproduced_without_fallback(self):
+        # Guard: the standalone dir really has no sibling hook, so the pre-fix loader would fail.
+        mod = self._standalone_copy()
+        sibling = Path(mod.__file__).resolve().parent / "_vault_unlock_hook.py"
+        self.assertFalse(sibling.exists())
+
+    def test_sibling_hook_preferred_over_repo_copy(self):
+        mod = self._standalone_copy(with_sibling_hook=True)
+        repo = self.tmp / "repo_without_hook"
+        repo.mkdir()
+        out = self._run_loader(mod, repo)
+        self.assertNotIn("LIVE_UNLOCK_CHECK_FAILED_TO_START", out)
+        self.assertEqual(len(self.records()), 1)
+
+    def test_missing_everywhere_does_not_propagate(self):
+        mod = self._standalone_copy()
+        repo = self.tmp / "empty_repo"
+        repo.mkdir()
+        out = self._run_loader(mod, repo)
+        self.assertIn("LIVE_UNLOCK_CHECK_FAILED_TO_START: FileNotFoundError", out)
+        self.assertEqual(self.records(), [])
+
+    def test_repo_scripts_copy_still_uses_sibling_hook(self):
+        out = self._run_loader(sga, self._repo_with_hook())
+        self.assertNotIn("LIVE_UNLOCK_CHECK_FAILED_TO_START", out)
+        self.assertEqual(len(self.records()), 1)
+
     def test_called_only_after_successful_push(self):
         src = (HERE / "sync_github_archive.py").read_text()
         i = src.index("pushed = push_archive(ok_to_publish)")
