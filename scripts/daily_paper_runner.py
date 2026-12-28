@@ -210,6 +210,11 @@ def _make_coid(prefix: str, cid: str, suffix: str) -> str:
     return f"{prefix}{str(cid)[-max_cid:]}{suffix}"[:48]
 
 
+DPR_PREFIX = "horsey-dpr-"          # this runner's own client_order_id prefix (entries: ...-in-<ts>, exits: ...-out-...)
+WORKING_STATUSES = frozenset({"new", "accepted", "pending_new", "partially_filled", "accepted_for_bidding",
+                              "pending_replace", "pending_cancel", "held", "calculated", "suspended", "stopped"})
+
+
 def _entry_coid(session: date, cid: str, now: datetime) -> str:
     return _make_coid(f"horsey-dpr-{session.strftime('%m%d')}-", cid, f"-in-{int(now.timestamp())}")
 
@@ -794,6 +799,7 @@ class DailyPaperRunner:
         self.st["run_starts"].append(now.isoformat(timespec="seconds"))
         self.log("RUNNER_START", mode=self.mode, modules=IMPL, restart=restart,
                  armed=list(self.st["armed"]), open_positions=len(self.st["positions"]))
+        self.adopt_own_positions(now, "startup")
         # a disarm / kill / invalidation that happened while no process was watching is rebuilt from today's own bars
         for sym in SYMBOLS:
             bars5 = self._bars5(sym, now)
@@ -1403,6 +1409,308 @@ class DailyPaperRunner:
             ident["strike"] = float(plan["legs"][0]["strike"])
         return ident
 
+    # ------------------------------------------------------------ broker-truth entry guard + adoption (Dec 28 fix)
+    def _orders_since(self, days_back: int = 7) -> List[dict]:
+        """All orders (any status, nested legs) from the last few days. Raises on any read problem."""
+        after = (self.session - timedelta(days=days_back)).isoformat() + "T00:00:00-06:00"
+        rows = self.req("GET", "/v2/orders", params={"status": "all", "limit": 500, "nested": "true",
+                                                     "direction": "desc", "after": after})
+        if not isinstance(rows, list):
+            raise RuntimeError("orders read returned a non-list")
+        return [o for o in rows if isinstance(o, dict)]
+
+    def _positions_raw(self) -> List[dict]:
+        rows = self.req("GET", "/v2/positions")
+        if not isinstance(rows, list):
+            raise RuntimeError("positions read returned a non-list")
+        return [p for p in rows if isinstance(p, dict) and p.get("symbol")]
+
+    @staticmethod
+    def _coid(o: dict) -> str:
+        return str(o.get("client_order_id") or (o.get("body") or {}).get("client_order_id") or "")
+
+    @classmethod
+    def _is_own_entry(cls, o: dict) -> bool:
+        c = cls._coid(o)
+        return c.startswith(DPR_PREFIX) and "-in-" in c
+
+    @classmethod
+    def _is_own_exit(cls, o: dict) -> bool:
+        c = cls._coid(o)
+        return c.startswith(DPR_PREFIX) and "-out-" in c
+
+    @staticmethod
+    def _order_legs(o: dict) -> List[dict]:
+        """[{occ, side}] for a single or mleg order."""
+        legs = o.get("legs") or []
+        if legs:
+            return [{"occ": l.get("symbol"), "side": str(l.get("side") or "buy").lower()} for l in legs if l.get("symbol")]
+        sym = o.get("symbol") or (o.get("body") or {}).get("symbol")
+        return [{"occ": sym, "side": str(o.get("side") or "buy").lower()}] if sym else []
+
+    @staticmethod
+    def _filled_qty(o: dict) -> int:
+        try:
+            return int(float(o.get("filled_qty") or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    @staticmethod
+    def _working(o: dict) -> bool:
+        return str(o.get("status") or "").lower() in WORKING_STATUSES
+
+    def _plan_occs(self, plan: dict) -> set:
+        return {l["occ"] for l in (plan.get("legs") or []) if l.get("occ")}
+
+    def _prior_entry_orders(self, orders: List[dict], plan: dict) -> List[dict]:
+        occs = self._plan_occs(plan)
+        return [o for o in orders if self._is_own_entry(o) and ({l["occ"] for l in self._order_legs(o)} & occs)]
+
+    def _pending_meta(self, cid: Optional[str] = None, occs: Optional[set] = None) -> Optional[dict]:
+        """Candidate saved just before an entry order left (this session or an earlier session's run folder)."""
+        pend = dict(self.st.get("pending_entries") or {})
+        base = self.run_dir.parent
+        try:
+            for d in sorted(base.glob("20*"), reverse=True):
+                if d == self.run_dir or not (d / "state.json").exists():
+                    continue
+                try:
+                    other = json.loads((d / "state.json").read_text()).get("pending_entries") or {}
+                except Exception:
+                    continue
+                for k, v in other.items():
+                    pend.setdefault(k, v)
+        except Exception:
+            pass
+        if cid and cid in pend:
+            return pend[cid]
+        for k, v in pend.items():
+            legs = {l.get("occ") for l in ((v.get("cand") or {}).get("plan") or {}).get("legs") or []}
+            if occs and legs & occs:
+                return v
+        return None
+
+    def _record_position(self, cand: dict, plan: dict, fq: int, fill_px: float, fill_ts: float, now: datetime,
+                         evidence_bar: Optional[dict], q: Dict[str, dict], coid: Optional[str], how: str) -> dict:
+        cid = cand["cid"]
+        self.ledger.mark(cid, "entered", "filled on a completed 5m close trigger")
+        self.st["armed"].pop(cid, None)
+        self.st["entries"] += 1
+        _ectx = self.ctx.get(cand["symbol"]) or {}
+        _epx = (evidence_bar or {}).get("c")
+        _eem = (_ectx.get("em") or {}).get("em")
+        _tp, _tps = self.take_profit_level(cand["direction"], float(_epx) if _epx is not None else None, _eem, cand.get("target"))
+        # Record-keeping only (sit-out score): grade this fill from the composite the runner already holds. The rule is
+        # documented at PM.entry_grade; it never gates, sizes or exits anything.
+        _ecomp = _ectx.get("comp") or {}
+        _grade = PM.entry_grade(_ecomp.get("composite") if _ecomp.get("composite") is not None else cand.get("composite"),
+                                cand["direction"],
+                                _ecomp.get("trend_confirmed") if _ecomp.get("composite") is not None else cand.get("trend_confirmed"))
+        _grade["entry_number"] = self.st["entries"]          # which entry of the day this was
+        filled_ct = datetime.fromtimestamp(fill_ts, CT).isoformat(timespec="seconds")
+        pos = {"cid": cid, "strategy": cand["strategy"], "label": cand.get("label"), "symbol": cand["symbol"],
+               "entry_px": _epx, "em_entry": _eem, "tp_underlying": _tp, "tp_source": _tps,
+               "wall_tags_entry": self.wall_tags(cand["symbol"], float(_epx) if _epx is not None else None, _eem),
+               "direction": cand["direction"], "structure": plan["structure"], "plan": plan, "qty": fq, "entry_net": round(fill_px, 4),
+               "worst_case": V.worst_case(fill_px, fq), "filled_ct": filled_ct, "filled_ts": fill_ts,
+               "invalidate": cand.get("invalidate"), "target": cand.get("target"),
+               "dte0": plan["expiry"] == self.session.isoformat(), "be_armed": False,
+               "mae_mfe": {"entry": fill_px, "low": fill_px, "high": fill_px}, "flags": cand.get("flags", []),
+               "evidence_bar": {k: (evidence_bar or {}).get(k) for k in ("t", "o", "h", "l", "c")},
+               "trigger": cand.get("trigger"), "source": cand.get("source"), "armed_ct": cand.get("armed_ct"),
+               "armed_by": cand.get("armed_by"), "exit_attempts": 0,
+               "entry_leg_mids": {l["occ"]: (q.get(l["occ"]) or {}).get("mid") for l in plan["legs"]},
+               "entry_client_order_id": coid, **_grade}
+        if how != "entry":
+            pos["recorded_by"] = how
+        self.st["positions"].append(pos)
+        (self.st.get("pending_entries") or {}).pop(cid, None)
+        self._log_fill("entry", pos, q, fill_px, fq, now)
+        self.log("ENTRY_FILLED", cid=cid, symbol=cand["symbol"], structure=plan["structure"], plan=plan_label(plan), qty=fq, net=fill_px,
+                 worst_case=pos["worst_case"], bar_close=(evidence_bar or {}).get("c"), entry_tag=_grade["entry_tag"],
+                 entry_composite=_grade["entry_composite"], entry_gate_margin=_grade["entry_gate_margin"],
+                 **({} if how == "entry" else {"recorded_by": how, "client_order_id": coid}))
+        self.save()
+        return pos
+
+    def _order_fill_ts(self, o: dict, default: datetime) -> float:
+        fa = o.get("filled_at")
+        if fa:
+            try:
+                return datetime.fromisoformat(str(fa).replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                pass
+        c = self._coid(o)
+        try:
+            return float(c.rsplit("-in-", 1)[1])
+        except (IndexError, ValueError):
+            return default.timestamp()
+
+    def _adopt_from_order(self, cand: dict, plan: dict, o: dict, now: datetime, evidence: Optional[dict],
+                          q: Optional[Dict[str, dict]], how: str) -> Optional[dict]:
+        fq = self._filled_qty(o)
+        if fq <= 0:
+            return None
+        try:
+            q = q if q is not None else self._quotes(plan, now)
+        except Exception:
+            q = {}
+        px = o.get("filled_avg_price")
+        fill_px = abs(float(px)) if px not in (None, "") else float(self._value(plan, q) or 0.0)
+        bar = (evidence or {}).get("bar")
+        return self._record_position(cand, plan, fq, fill_px, self._order_fill_ts(o, now), now, bar, q, self._coid(o), how)
+
+    def _pre_entry_broker_check(self, cand: dict, plan: dict, now: datetime, evidence: dict) -> Optional[str]:
+        """Before any entry: look at the broker for this runner's own earlier entry orders on the same contract(s).
+        Returns None when it is safe to send, or a block reason. Records an untracked earlier fill as a position."""
+        cid = cand["cid"]
+        try:
+            orders = self._orders_since()
+            positions = self._positions_raw()
+        except Exception as e:
+            self.log("ENTRY_BLOCKED_BROKER_CHECK_FAILED", cid=cid, err=str(e)[:160])
+            return "broker_check_failed"
+        prior = self._prior_entry_orders(orders, plan)
+        filled = [o for o in prior if self._filled_qty(o) > 0]
+        working = [o for o in prior if self._working(o)]
+        if filled:
+            held = {p["symbol"]: p for p in positions}
+            occs = self._plan_occs(plan)
+            if any(s in held for s in occs) and not any(p["cid"] == cid for p in self.st["positions"]):
+                if not any({l["occ"] for l in p["plan"]["legs"]} & occs for p in self.st["positions"]):
+                    self._adopt_from_order(cand, plan, filled[0], now, evidence, None, "broker_fill_recovered")
+                    self.log("ENTRY_BLOCKED_ALREADY_FILLED", cid=cid, client_order_id=self._coid(filled[0]),
+                             filled_qty=self._filled_qty(filled[0]), recorded=True)
+                    return "already_filled_recorded"
+            self.st["armed"].pop(cid, None)
+            self.log("ENTRY_BLOCKED_ALREADY_FILLED", cid=cid, client_order_id=self._coid(filled[0]),
+                     filled_qty=self._filled_qty(filled[0]), recorded=False)
+            return "already_filled"
+        if working:
+            self.log("ENTRY_BLOCKED_WORKING_ORDER", cid=cid, client_order_id=self._coid(working[0]),
+                     status=working[0].get("status"))
+            return "working_order"
+        return None
+
+    def _settle_after_cancel(self, o: dict) -> dict:
+        """After a cancel request, re-read the order: it may have filled (fully or partly) before the cancel landed."""
+        oid = o.get("id")
+        if not oid:
+            return o
+        for _ in range(3):
+            try:
+                cur = self.req("GET", f"/v2/orders/{oid}")
+            except Exception:
+                cur = None
+            if isinstance(cur, dict) and cur.get("status"):
+                o = cur
+                if not self._working(o) and str(o.get("status")).lower() != "pending_cancel":
+                    return o
+            self.sleep(1)
+        return o
+
+    # ------------------------------------------------------------ adoption of the runner's own untracked fills
+    def _closed_order_ids(self) -> set:
+        return {p.get("entry_client_order_id") for p in self.st.get("closed") or [] if p.get("entry_client_order_id")}
+
+    def adopt_own_positions(self, now: datetime, where: str, dry_run: bool = False) -> List[dict]:
+        """Adopt broker option positions opened by this runner's own horsey-dpr- entry orders but not tracked in state
+        (e.g. a fill the runner missed, or a position carried overnight). Never adopts horsey-p3- or foreign positions.
+        Adopts at most the quantity filled by its own orders net of its own exits."""
+        self.now = now
+        try:
+            orders = self._orders_since()
+            positions = self._positions_raw()
+        except Exception as e:
+            self.log("ADOPT_BROKER_READ_FAILED", where=where, err=str(e)[:160])
+            return []
+        tracked = {l["occ"] for p in self.st["positions"] for l in p["plan"]["legs"]}
+        closed_ids = self._closed_order_ids()
+        own_exit_qty: Dict[str, float] = {}
+        for o in orders:
+            if self._is_own_exit(o):
+                for l in self._order_legs(o):
+                    fq = self._filled_qty(o)
+                    if o.get("legs"):
+                        try:
+                            fq = int(float(l.get("filled_qty") or o.get("filled_qty") or 0))
+                        except (TypeError, ValueError):
+                            pass
+                    own_exit_qty[l["occ"]] = own_exit_qty.get(l["occ"], 0.0) + fq
+        held: Dict[str, float] = {}
+        for p in positions:
+            q = float(p.get("qty") or 0)
+            if str(p.get("side") or "").lower() == "short":
+                q = -abs(q)
+            held[p["symbol"]] = q
+        adopted = []
+        for o in sorted([o for o in orders if self._is_own_entry(o)], key=lambda x: str(x.get("submitted_at") or "")):
+            legs = self._order_legs(o)
+            occs = {l["occ"] for l in legs}
+            if self._filled_qty(o) <= 0 or not occs or (occs & tracked) or self._coid(o) in closed_ids:
+                continue
+            if any(TI.parse_occ(s) is None for s in occs):
+                continue                                   # options only: never adopt shares (P3 holds SPY/QQQ/IWM)
+            live = []
+            for l in legs:
+                h = held.get(l["occ"], 0.0)
+                live.append(h if l["side"] == "buy" else -h)
+            if not any(x > 0 for x in live):
+                continue
+            own_net = self._filled_qty(o) - max(own_exit_qty.get(s, 0.0) for s in occs)
+            qty = int(min([own_net] + [x for x in live if x > 0]))
+            if qty <= 0:
+                continue
+            plan = self._plan_from_order(o, legs)
+            if plan is None:
+                self.log("ADOPT_SKIPPED_PLAN_UNKNOWN", client_order_id=self._coid(o), where=where)
+                continue
+            meta = self._pending_meta(occs=occs)
+            cand = dict((meta or {}).get("cand") or {})
+            parsed = TI.parse_occ(legs[0]["occ"])
+            if not cand:
+                right = plan.get("right")
+                cand = {"cid": "ADOPTED-" + self._coid(o), "strategy": "adopted", "label": "Adopted own fill",
+                        "symbol": parsed["underlying"], "direction": "long" if right == "C" else "short",
+                        "source": "adopted", "flags": []}
+            cand["plan"] = plan
+            fill_ts = self._order_fill_ts(o, now)
+            px = o.get("filled_avg_price")
+            fill_px = abs(float(px)) if px not in (None, "") else 0.0
+            info = {"cid": cand["cid"], "client_order_id": self._coid(o), "qty": qty, "entry_net": fill_px,
+                    "plan": plan_label(plan), "structure": plan["structure"], "where": where,
+                    "filled_ct": datetime.fromtimestamp(fill_ts, CT).isoformat(timespec="seconds"),
+                    "stops": "stop policy v2: structure stop, -60% catastrophe stop, breakeven after +50%, 75-minute no-progress, take profit; time stops and hard flat",
+                    "invalidate": cand.get("invalidate")}
+            adopted.append(info)
+            tracked |= occs
+            if dry_run:
+                continue
+            before = len(self.st["positions"])
+            pos = self._record_position(cand, plan, qty, fill_px, fill_ts, now, None, {}, self._coid(o), f"adopted_{where}")
+            if len(self.st["positions"]) > before:
+                pos["adopted"] = where
+            self.log("POSITION_ADOPTED", **info)
+        return adopted
+
+    def _plan_from_order(self, o: dict, legs: List[dict]) -> Optional[dict]:
+        parsed = [(l, TI.parse_occ(l["occ"])) for l in legs]
+        if any(p is None for _, p in parsed):
+            return None
+        if len(parsed) == 1:
+            l, p = parsed[0]
+            return {"structure": "single", "underlying": p["underlying"], "expiry": p["expiry"], "right": p["right"],
+                    "legs": [{"occ": l["occ"], "strike": p["strike"], "side": "buy"}]}
+        if len(parsed) == 2:
+            parsed.sort(key=lambda x: 0 if x[0]["side"] == "buy" else 1)
+            (l0, p0), (l1, p1) = parsed
+            return {"structure": "vertical", "underlying": p0["underlying"], "expiry": p0["expiry"], "right": p0["right"],
+                    "width": abs(float(p0["strike"]) - float(p1["strike"])),
+                    "legs": [{"occ": l0["occ"], "strike": p0["strike"], "side": "buy"},
+                             {"occ": l1["occ"], "strike": p1["strike"], "side": "sell"}]}
+        return None
+
+
     def try_entry(self, cand: dict, evidence: dict, now: datetime, killed: Optional[dict],
                   proposed_plan: Optional[dict] = None) -> Optional[dict]:
         cid = cand["cid"]; plan = cand["plan"]
@@ -1487,59 +1795,54 @@ class DailyPaperRunner:
         if RO.is_killed([self.run_dir], root=self.root):        # last look right before the order leaves
             self.log("ENTRY_SKIPPED_KILLED", cid=cid)
             return None
+        if self._pre_entry_broker_check(cand, plan, now, evidence) is not None:
+            return None
+        self.st.setdefault("pending_entries", {})[cid] = {"cand": cand, "coid": coid,
+                                                        "saved_ct": now.isoformat(timespec="seconds")}
+        self.save()                                             # survives an interruption after the order leaves
         try:
             o = self.req("POST", "/v2/orders", body=body)
         except Exception as e:
             self.log("ENTRY_SUBMIT_FAILED", cid=cid, err=str(e)[:160])
+            self._pre_entry_broker_check(cand, plan, now, evidence)   # records it if the broker did receive it
             return None
         o = self._wait_fill(o)
         fq = int(float(o.get("filled_qty") or 0))
         if o.get("status") != "filled" or fq <= 0:
-            try:
-                self.req("DELETE", f"/v2/orders/{o.get('id')}")
-            except Exception:
-                pass
-            self.ledger.mark(cid, "cancelled", "entry limit at the net mid did not fill; no chase")
-            self.log("ENTRY_UNFILLED", cid=cid)
-            self.st["armed"].pop(cid, None)
-            return None
+            if fq <= 0:
+                try:
+                    self.req("DELETE", f"/v2/orders/{o.get('id')}")
+                except Exception:
+                    pass
+            o = self._settle_after_cancel(o)
+            fq = int(float(o.get("filled_qty") or 0))
+            if fq > 0:
+                # filled (fully or partly) before the cancel landed, or a partial fill: keep it as a tracked position
+                self.log("ENTRY_FILL_FOUND_AFTER_WAIT", cid=cid, status=o.get("status"), filled_qty=fq,
+                         client_order_id=o.get("client_order_id") or coid)
+                if self._working(o):
+                    try:
+                        self.req("DELETE", f"/v2/orders/{o.get('id')}")
+                    except Exception:
+                        pass
+                    o = self._settle_after_cancel(o)
+                    fq = max(fq, int(float(o.get("filled_qty") or 0)))
+            elif self._working(o):
+                # cancel not confirmed: leave it for the broker check / adoption; never mark it unfilled
+                self.log("ENTRY_CANCEL_UNCONFIRMED", cid=cid, status=o.get("status"), client_order_id=coid)
+                return None
+            else:
+                self.ledger.mark(cid, "cancelled", "entry limit at the net mid did not fill; no chase")
+                self.log("ENTRY_UNFILLED", cid=cid)
+                self.st["armed"].pop(cid, None)
+                (self.st.get("pending_entries") or {}).pop(cid, None)
+                return None
         fill_px = float(o.get("filled_avg_price") or net)
         fill_ts = now.timestamp()
         viol = TI.audit_fill(fill_ts, evidence)
         if viol:
             self.log("FILL_AUDIT_VIOLATION", cid=cid, violation=viol)
-        self.ledger.mark(cid, "entered", "filled on a completed 5m close trigger")
-        self.st["armed"].pop(cid, None)
-        self.st["entries"] += 1
-        _ectx = self.ctx.get(cand["symbol"]) or {}
-        _epx = evidence["bar"].get("c")
-        _eem = (_ectx.get("em") or {}).get("em")
-        _tp, _tps = self.take_profit_level(cand["direction"], float(_epx) if _epx is not None else None, _eem, cand.get("target"))
-        # Record-keeping only (sit-out score): grade this fill from the composite the runner already holds. The rule is
-        # documented at PM.entry_grade; it never gates, sizes or exits anything.
-        _ecomp = _ectx.get("comp") or {}
-        _grade = PM.entry_grade(_ecomp.get("composite") if _ecomp.get("composite") is not None else cand.get("composite"),
-                                cand["direction"],
-                                _ecomp.get("trend_confirmed") if _ecomp.get("composite") is not None else cand.get("trend_confirmed"))
-        _grade["entry_number"] = self.st["entries"]          # which entry of the day this was
-        pos = {"cid": cid, "strategy": cand["strategy"], "label": cand.get("label"), "symbol": cand["symbol"],
-               "entry_px": _epx, "em_entry": _eem, "tp_underlying": _tp, "tp_source": _tps,
-               "wall_tags_entry": self.wall_tags(cand["symbol"], float(_epx) if _epx is not None else None, _eem),
-               "direction": cand["direction"], "structure": plan["structure"], "plan": plan, "qty": fq, "entry_net": round(fill_px, 4),
-               "worst_case": V.worst_case(fill_px, fq), "filled_ct": now.isoformat(timespec="seconds"), "filled_ts": fill_ts,
-               "invalidate": cand.get("invalidate"), "target": cand.get("target"),
-               "dte0": plan["expiry"] == self.session.isoformat(), "be_armed": False,
-               "mae_mfe": {"entry": fill_px, "low": fill_px, "high": fill_px}, "flags": cand.get("flags", []),
-               "evidence_bar": {k: evidence["bar"].get(k) for k in ("t", "o", "h", "l", "c")},
-               "trigger": cand.get("trigger"), "source": cand["source"], "armed_ct": cand.get("armed_ct"),
-               "armed_by": cand.get("armed_by"), "exit_attempts": 0,
-               "entry_leg_mids": {l["occ"]: (q.get(l["occ"]) or {}).get("mid") for l in plan["legs"]}, **_grade}
-        self.st["positions"].append(pos)
-        self._log_fill("entry", pos, q, fill_px, fq, now)
-        self.log("ENTRY_FILLED", cid=cid, symbol=cand["symbol"], structure=plan["structure"], plan=plan_label(plan), qty=fq, net=fill_px,
-                 worst_case=pos["worst_case"], bar_close=evidence["bar"].get("c"), entry_tag=_grade["entry_tag"],
-                 entry_composite=_grade["entry_composite"], entry_gate_margin=_grade["entry_gate_margin"])
-        return pos
+        return self._record_position(cand, plan, fq, fill_px, fill_ts, now, evidence.get("bar"), q, coid, "entry")
 
     def _wait_fill(self, o: dict) -> dict:
         if o.get("status") == "filled":
@@ -1930,6 +2233,7 @@ class DailyPaperRunner:
 
     # ------------------------------------------------------------ reconciliation
     def reconcile(self) -> dict:
+        self.adopt_own_positions(self.now, "recon")
         sq: Dict[str, float] = {}
         for p in self.st["positions"]:
             for l in p["plan"]["legs"]:
