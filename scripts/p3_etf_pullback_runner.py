@@ -292,6 +292,17 @@ class AlpacaPaperClient:
             params["after"] = after
         return self.paper_request("GET", "/v2/orders", params=params)
 
+    def get_order_by_client_order_id(self, client_order_id: str) -> Optional[Dict[str, Any]]:
+        """GET a single order by client_order_id; returns None when the broker reports 404."""
+        try:
+            return self.paper_request(
+                "GET", "/v2/orders:by_client_order_id", params={"client_order_id": client_order_id}
+            )
+        except RuntimeError as exc:
+            if "HTTP 404" in str(exc):
+                return None
+            raise
+
     def submit_market_order(
         self,
         symbol: str,
@@ -886,6 +897,320 @@ def _open_equity_orders_by_sym(orders: Iterable[Dict[str, Any]]) -> Dict[str, Li
     return out
 
 
+# ---------------------------------------------------------------------------
+# Broker fill reconciliation (read-only broker lookups; never places/cancels orders)
+# ---------------------------------------------------------------------------
+P3_ORDER_PREFIX = "horsey-p3-"
+_TERMINAL_DEAD = {"canceled", "cancelled", "rejected", "expired", "replaced"}
+_WORKING = {
+    "new", "accepted", "pending_new", "partially_filled", "accepted_for_bidding",
+    "pending_replace", "pending_cancel", "held", "done_for_day", "stopped",
+    "suspended", "calculated", "pending_review",
+}
+
+
+class BrokerLookupError(RuntimeError):
+    """Broker order/position lookup failed or returned unusable data (callers fail closed)."""
+
+
+class ReadOnlyPaperBroker:
+    """Wrapper exposing only GET reads. Any order placement attempt raises."""
+
+    def __init__(self, client: "AlpacaPaperClient"):
+        self._client = client
+        self.base_url = client.base_url
+
+    def get_positions(self) -> List[Dict[str, Any]]:
+        return self._client.get_positions()
+
+    def get_orders(self, status: str = "all", after: Optional[str] = None, limit: int = 500) -> List[Dict[str, Any]]:
+        return self._client.get_orders(status=status, after=after, limit=limit)
+
+    def get_order_by_client_order_id(self, client_order_id: str) -> Optional[Dict[str, Any]]:
+        return self._client.get_order_by_client_order_id(client_order_id)
+
+    def submit_market_order(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        raise PaperOnlyError("reconcile-only broker cannot place, replace or cancel orders")
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith(("submit", "cancel", "replace", "close", "delete", "post")):
+            raise PaperOnlyError(f"reconcile-only broker cannot call {name}")
+        raise AttributeError(name)
+
+
+def _num_or_none(v: Any) -> Optional[float]:
+    if v is None or v == "":
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _coid_date(coid: str) -> Optional[str]:
+    # horsey-p3-YYYYMMDD-SYM-side-attempt
+    parts = str(coid).split("-")
+    if len(parts) >= 3 and len(parts[2]) == 8 and parts[2].isdigit():
+        s = parts[2]
+        return f"{s[:4]}-{s[4:6]}-{s[6:]}"
+    return None
+
+
+def fetch_p3_broker_orders(broker: Any, state: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Return {client_order_id: broker order} for every horsey-p3-* order known to state or broker.
+
+    Raises BrokerLookupError on any failed read (fail closed)."""
+    known: List[str] = []
+    dates: List[str] = []
+    for d, orders in (state.get("orders_by_date") or {}).items():
+        dates.append(str(d))
+        for coid in (orders or {}):
+            if str(coid).startswith(P3_ORDER_PREFIX):
+                known.append(str(coid))
+    for sym, px in (state.get("pending_exits") or {}).items():
+        if isinstance(px, dict) and px.get("client_order_id"):
+            known.append(str(px["client_order_id"]))
+    for coid in known:
+        d = _coid_date(coid)
+        if d:
+            dates.append(d)
+    for pos in (state.get("positions") or {}).values():
+        if isinstance(pos, dict) and pos.get("entry_date"):
+            dates.append(str(pos["entry_date"]))
+    if dates:
+        after = (date.fromisoformat(min(dates)) - timedelta(days=1)).isoformat() + "T00:00:00Z"
+    else:
+        after = (datetime.now(CT).date() - timedelta(days=30)).isoformat() + "T00:00:00Z"
+
+    found: Dict[str, Dict[str, Any]] = {}
+    try:
+        listed = broker.get_orders(status="all", after=after, limit=500)
+    except Exception as exc:
+        raise BrokerLookupError(f"order list read failed: {str(exc)[:200]}") from exc
+    if not isinstance(listed, list):
+        raise BrokerLookupError("order list read returned a non-list")
+    for o in listed:
+        if isinstance(o, dict):
+            coid = str(o.get("client_order_id") or "")
+            if coid.startswith(P3_ORDER_PREFIX):
+                found[coid] = o
+    # Look up any state-known order missing from the list directly (covers list limits).
+    for coid in known:
+        if coid in found:
+            continue
+        try:
+            o = broker.get_order_by_client_order_id(coid)
+        except Exception as exc:
+            raise BrokerLookupError(f"order lookup failed for {coid}: {str(exc)[:200]}") from exc
+        if isinstance(o, dict) and o.get("client_order_id"):
+            found[coid] = o
+    return found
+
+
+def _order_fill(o: Optional[Dict[str, Any]]) -> Tuple[str, float, Optional[float]]:
+    if not o:
+        return "not_found", 0.0, None
+    status = str(o.get("status") or "").lower()
+    fq = _num_or_none(o.get("filled_qty")) or 0.0
+    avg = _num_or_none(o.get("filled_avg_price"))
+    return status, fq, avg
+
+
+def reconcile_state_with_broker(
+    state: Dict[str, Any],
+    broker_orders: Dict[str, Dict[str, Any]],
+    broker_positions: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Apply actual broker fill status/qty/avg price to P3 state in place. Idempotent.
+
+    - Entry (buy) orders: position order_status <- broker status; when filled_qty > 0 and an avg
+      fill price exists, entry_price <- avg fill (original estimate kept in entry_price_est) and
+      qty <- filled_qty. Terminal dead orders with zero fill remove the unfilled position.
+    - Exit (sell) orders: status/fill recorded; realized P&L recomputed from actual exit fill vs
+      actual entry fill once the exit is filled; a terminal unfilled exit restores the position
+      from the snapshot saved at exit submission when the broker still holds the shares.
+    Returns a summary dict (changes, notes, broker cross-check)."""
+    changes: List[Dict[str, Any]] = []
+    notes: List[str] = []
+    positions = state.setdefault("positions", {})
+    orders_by_date = state.setdefault("orders_by_date", {})
+    pending_exits = state.setdefault("pending_exits", {})
+
+    # Record broker orders not present in state (e.g. submitted but state write lost).
+    for coid, o in broker_orders.items():
+        d = _coid_date(coid) or "unknown"
+        bucket = orders_by_date.setdefault(d, {})
+        if coid not in bucket:
+            bucket[coid] = {
+                "symbol": str(o.get("symbol") or "").upper(),
+                "side": str(o.get("side") or "").lower(),
+                "qty": int(round(_num_or_none(o.get("qty")) or 0)),
+                "status": None,
+                "submitted_ct": None,
+                "note": "found_on_broker_not_in_state",
+            }
+            notes.append(f"{coid}: broker order not recorded in state; recorded now")
+
+    # Update every recorded P3 order from the broker.
+    for d in sorted(orders_by_date):
+        for coid, rec in sorted((orders_by_date.get(d) or {}).items()):
+            if not str(coid).startswith(P3_ORDER_PREFIX) or not isinstance(rec, dict):
+                continue
+            o = broker_orders.get(coid)
+            status, fq, avg = _order_fill(o)
+            before = {"status": rec.get("status"), "filled_qty": rec.get("filled_qty"),
+                      "filled_avg_price": rec.get("filled_avg_price")}
+            if o is None:
+                if rec.get("status") not in (None, "not_found"):
+                    notes.append(f"{coid}: not found on broker; status left as {rec.get('status')}")
+                continue
+            rec["status"] = status
+            rec["filled_qty"] = int(round(fq)) if abs(fq - round(fq)) < 1e-9 else fq
+            rec["filled_avg_price"] = avg
+            if o.get("filled_at"):
+                rec["filled_at"] = o.get("filled_at")
+            after_ = {"status": rec.get("status"), "filled_qty": rec.get("filled_qty"),
+                      "filled_avg_price": rec.get("filled_avg_price")}
+            if before != after_:
+                changes.append({"client_order_id": coid, "symbol": rec.get("symbol"),
+                                "side": rec.get("side"), "before": before, "after": after_})
+
+    def orders_for(sym: str, side: str) -> List[Tuple[str, str, Dict[str, Any]]]:
+        out = []
+        for d in sorted(orders_by_date):
+            for coid, rec in (orders_by_date.get(d) or {}).items():
+                if (isinstance(rec, dict) and str(coid).startswith(P3_ORDER_PREFIX)
+                        and str(rec.get("symbol") or "").upper() == sym
+                        and str(rec.get("side") or "").lower() == side):
+                    out.append((str(d), str(coid), rec))
+        return out
+
+    # Entry reconciliation for open positions.
+    for sym in list(positions.keys()):
+        pos = positions.get(sym)
+        if not isinstance(pos, dict):
+            continue
+        entry_date = str(pos.get("entry_date") or "")
+        buys = [b for b in orders_for(sym, "buy") if _coid_date(b[1]) == entry_date or b[0] == entry_date]
+        if not buys:
+            notes.append(f"{sym}: no horsey-p3 buy order recorded for entry {entry_date}")
+            continue
+        _, coid, rec = buys[-1]
+        if coid not in broker_orders:
+            notes.append(f"{sym}: entry order {coid} not found on broker; position left unchanged")
+            continue
+        status = str(rec.get("status") or "").lower()
+        fq = float(rec.get("filled_qty") or 0)
+        avg = _num_or_none(rec.get("filled_avg_price"))
+        before = {k: pos.get(k) for k in ("qty", "entry_price", "order_status", "filled_qty", "cost_basis")}
+        if "entry_price_est" not in pos:
+            pos["entry_price_est"] = float(pos["entry_price"])
+        pos["entry_client_order_id"] = coid
+        pos["order_status"] = status
+        pos["filled_qty"] = int(round(fq)) if abs(fq - round(fq)) < 1e-9 else fq
+        if fq > 0 and avg is not None:
+            pos["filled_avg_price"] = avg
+            pos["entry_price"] = avg
+            pos["cost_basis"] = round(fq * avg, 2)
+            pos["qty"] = int(round(fq)) if abs(fq - round(fq)) < 1e-9 else fq
+        elif status in _TERMINAL_DEAD and fq <= 0:
+            positions.pop(sym, None)
+            changes.append({"position": sym, "action": "removed_unfilled_entry", "status": status,
+                            "before": before})
+            continue
+        after_ = {k: pos.get(k) for k in ("qty", "entry_price", "order_status", "filled_qty", "cost_basis")}
+        if before != after_:
+            changes.append({"position": sym, "action": "entry_reconciled", "before": before, "after": after_})
+
+    # Exit reconciliation.
+    realized_adjust = 0.0
+    for sym in UNIVERSE:
+        sells = orders_for(sym, "sell")
+        for d, coid, rec in sells:
+            status = str(rec.get("status") or "").lower()
+            fq = float(rec.get("filled_qty") or 0)
+            avg = _num_or_none(rec.get("filled_avg_price"))
+            snap = pending_exits.get(coid)
+            if fq > 0 and avg is not None:
+                rec["exit_avg_price"] = avg
+                if isinstance(snap, dict):
+                    entry_px = _num_or_none(snap.get("entry_price"))
+                    if entry_px is not None:
+                        actual = round(fq * (avg - entry_px), 2)
+                        booked = float(snap.get("pnl_booked_est") or 0.0)
+                        if snap.get("pnl_actual") != actual:
+                            delta = round(actual - (snap["pnl_actual"] if snap.get("pnl_actual") is not None else booked), 2)
+                            realized_adjust += delta
+                            snap["pnl_actual"] = actual
+                            changes.append({"exit": coid, "action": "exit_pnl_reconciled",
+                                            "pnl_actual": actual, "delta": delta})
+                    if status == "filled" or (status in _TERMINAL_DEAD and fq > 0):
+                        snap["closed"] = True
+                # Partial exit still working or terminal partial: keep remaining shares tracked.
+                if isinstance(snap, dict) and status != "filled" and status not in _TERMINAL_DEAD:
+                    # Exit still working after a partial fill: keep the unsold remainder tracked.
+                    remaining = float(snap.get("qty") or 0) - fq
+                    if remaining > 0 and sym not in positions:
+                        restored = dict(snap.get("position") or {})
+                        if restored:
+                            restored["qty"] = int(round(remaining))
+                            restored["exit_partial_client_order_id"] = coid
+                            positions[sym] = restored
+                            changes.append({"position": sym, "action": "restored_partial_exit_remainder",
+                                            "qty": restored["qty"]})
+                elif isinstance(snap, dict) and status in _TERMINAL_DEAD:
+                    # Exit ended (canceled/expired/rejected) after a partial fill: remainder stays held.
+                    remaining = float(snap.get("qty") or 0) - fq
+                    if remaining > 0 and sym not in positions:
+                        restored = dict(snap.get("position") or {})
+                        if restored:
+                            restored["qty"] = int(round(remaining))
+                            positions[sym] = restored
+                            changes.append({"position": sym, "action": "restored_partial_exit_remainder",
+                                            "qty": restored["qty"]})
+                if isinstance(snap, dict) and status == "filled":
+                    cur = positions.get(sym)
+                    if isinstance(cur, dict) and cur.get("exit_partial_client_order_id") == coid:
+                        positions.pop(sym, None)
+                        changes.append({"position": sym, "action": "removed_after_exit_filled"})
+            elif status in _TERMINAL_DEAD and fq <= 0 and isinstance(snap, dict) and not snap.get("restored"):
+                if sym not in positions and isinstance(snap.get("position"), dict):
+                    positions[sym] = dict(snap["position"])
+                    booked = float(snap.get("pnl_booked_est") or 0.0)
+                    realized_adjust -= booked
+                    state["closed_trades_count"] = max(0, int(state.get("closed_trades_count", 0)) - 1)
+                    snap["restored"] = True
+                    changes.append({"position": sym, "action": "restored_after_unfilled_exit", "status": status})
+    if realized_adjust:
+        state["realized_pnl"] = round(float(state.get("realized_pnl", 0.0)) + realized_adjust, 2)
+
+    cross: Dict[str, Any] = {}
+    if broker_positions is not None:
+        bq = _broker_equity_positions(broker_positions)
+        for sym in UNIVERSE:
+            sq = float((positions.get(sym) or {}).get("qty") or 0)
+            cross[sym] = {"state_qty": sq, "broker_qty": bq.get(sym, 0), "match": abs(sq - bq.get(sym, 0)) < 1e-9}
+            if not cross[sym]["match"]:
+                notes.append(f"{sym}: state qty {sq} != broker qty {bq.get(sym, 0)}")
+
+    state["last_reconcile_ct"] = datetime.now(CT).isoformat(timespec="seconds")
+    return {"changes": changes, "notes": notes, "broker_cross_check": cross,
+            "p3_orders_seen": len(broker_orders)}
+
+
+def reconcile_from_broker(broker: Any, state: Dict[str, Any]) -> Dict[str, Any]:
+    """Read broker orders + positions (GET only) and reconcile state. Raises BrokerLookupError."""
+    orders = fetch_p3_broker_orders(broker, state)
+    try:
+        positions = broker.get_positions()
+    except Exception as exc:
+        raise BrokerLookupError(f"positions read failed: {str(exc)[:200]}") from exc
+    if not isinstance(positions, list):
+        raise BrokerLookupError("positions read returned a non-list")
+    return reconcile_state_with_broker(state, orders, positions)
+
+
 def execute_p3_session(
     client: AlpacaPaperClient,
     evaluation: Dict[str, Any],
@@ -996,6 +1321,15 @@ def execute_p3_session(
         }
         closed_pos = positions.pop(sym, None) or {}
         est_pnl = round(sell_qty * (float(ex["close_price"]) - float(ex["entry_price"])), 2)
+        state.setdefault("pending_exits", {})[coid] = {
+            "client_order_id": coid,
+            "symbol": sym,
+            "qty": sell_qty,
+            "entry_price": float(ex["entry_price"]),
+            "pnl_booked_est": est_pnl,
+            "position": dict(closed_pos) if closed_pos else None,
+            "submitted_ct": now_ct,
+        }
         state["realized_pnl"] = round(float(state.get("realized_pnl", 0.0)) + est_pnl, 2)
         state["closed_trades_count"] = int(state.get("closed_trades_count", 0)) + 1
         trade_rec = {
@@ -1058,6 +1392,7 @@ def execute_p3_session(
             "qty": qty,
             "entry_date": date_str,
             "entry_price": float(ent["close_price"]),
+            "entry_price_est": float(ent["close_price"]),
             "est_notional": float(ent["est_notional"]),
             "order_status": resp.get("status"),
         }
@@ -1486,6 +1821,11 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Submit paper market orders on paper-api.alpaca.markets and persist state.",
     )
+    mode_grp.add_argument(
+        "--reconcile-only",
+        action="store_true",
+        help="Read-only broker reconciliation of P3 order fills into state.json. Never places, replaces or cancels orders.",
+    )
     parser.add_argument(
         "--as-of",
         type=str,
@@ -1526,6 +1866,28 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
     run_dir = default_run_dir(root)
     creds = load_alpaca_env(root)
     client = AlpacaPaperClient(creds["key_id"], creds["secret"], base_url=creds["base_url"])
+
+    if args.reconcile_only:
+        if args.sync_shared or args.push_shared:
+            print("RECONCILE_ONLY: --sync-shared/--push-shared ignored (reconcile-only writes local state only)")
+        ro_broker = ReadOnlyPaperBroker(client)
+        state = load_state(run_dir)
+        try:
+            summary = reconcile_from_broker(ro_broker, state)
+        except BrokerLookupError as exc:
+            print(f"RECONCILE_FAILED_FAIL_CLOSED: {exc}; state.json NOT modified; no orders sent")
+            return 2
+        save_json_atomic(run_dir / "state.json", state)
+        out = {
+            "mode": "reconcile_only",
+            "timestamp_ct": datetime.now(CT).isoformat(timespec="seconds"),
+            "orders_submitted": 0,
+            "reconcile": summary,
+            "positions": state.get("positions", {}),
+            "realized_pnl": state.get("realized_pnl", 0.0),
+        }
+        print(json.dumps(out, indent=2))
+        return 0
 
     as_of_date = date.fromisoformat(args.as_of) if args.as_of else datetime.now(CT).date()
     start_date = as_of_date - timedelta(days=DEFAULT_LOOKBACK_DAYS)
@@ -1593,6 +1955,27 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         )
 
     state = load_state(run_dir)
+    try:
+        reconcile_summary = reconcile_from_broker(ReadOnlyPaperBroker(client), state)
+    except BrokerLookupError as exc:
+        killed = RO.is_killed([run_dir], root=root)
+        result = {
+            "status": "reconcile_failed_fail_closed",
+            "mode": "execute_blocked_reconcile_failed" if args.execute else "dry_run_reconcile_failed",
+            "timestamp_ct": datetime.now(CT).isoformat(timespec="seconds"),
+            "session_date": as_of_date.isoformat(),
+            "kill_flag_set": bool(killed),
+            "orders_submitted": 0,
+            "skip_reason": f"Broker fill reconciliation failed: {exc}; no orders sent, state not modified",
+            "actions": [{"action": "RECONCILE_FAILED_FAIL_CLOSED", "reason": str(exc)[:200]}],
+            "evaluation": None,
+        }
+        print(f"RECONCILE_FAILED_FAIL_CLOSED: {exc}; no orders sent; state not modified")
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(format_report(result))
+        return 2
     evaluation = evaluate_p3_session(bars_by_sym, state.get("positions", {}))
     result = execute_p3_session(
         client=client,
@@ -1606,6 +1989,7 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
     result["session_open_ct"] = guard["session_open_ct"]
     result["session_close_ct"] = guard["session_close_ct"]
     result["is_early_close"] = guard["is_early_close"]
+    result["reconcile"] = reconcile_summary
 
     if args.sync_shared:
         sync_info = sync_to_shared_repo(

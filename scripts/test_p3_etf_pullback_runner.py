@@ -485,5 +485,275 @@ class TestHolidayAndEarlyCloseGuards(unittest.TestCase):
         self.assertEqual(g["session_close_ct"], "12:00")
 
 
+
+# ---------------------------------------------------------------------------
+# Fill reconciliation tests (synthetic fixtures only)
+# ---------------------------------------------------------------------------
+def _synthetic_state():
+    return {
+        "strategy": "G-HYP-02-P3",
+        "positions": {
+            "IWM": {"symbol": "IWM", "sleeve": "S1", "rule": "pdh", "qty": 10, "entry_date": "2026-12-28",
+                    "entry_price": 100.00, "est_notional": 1000.0, "order_status": "pending_new"},
+            "QQQ": {"symbol": "QQQ", "sleeve": "S4", "rule": "pdh", "qty": 5, "entry_date": "2026-12-28",
+                    "entry_price": 200.00, "est_notional": 1000.0, "order_status": "pending_new"},
+        },
+        "orders_by_date": {
+            "2026-12-28": {
+                "horsey-p3-20261228-IWM-buy-1": {"symbol": "IWM", "side": "buy", "qty": 10, "status": "pending_new"},
+                "horsey-p3-20261228-QQQ-buy-1": {"symbol": "QQQ", "side": "buy", "qty": 5, "status": "pending_new"},
+            }
+        },
+        "realized_pnl": 0.0,
+        "closed_trades_count": 0,
+    }
+
+
+def _border(coid, sym, side, qty, status, filled_qty=0, avg=None):
+    return {"client_order_id": coid, "symbol": sym, "side": side, "qty": str(qty), "status": status,
+            "filled_qty": str(filled_qty), "filled_avg_price": None if avg is None else str(avg),
+            "asset_class": "us_equity"}
+
+
+class ReconcileBroker:
+    base_url = P3.ALPACA_PAPER_HOST
+
+    def __init__(self, orders, positions=None, fail=False):
+        self.orders = list(orders)
+        self.positions = list(positions or [])
+        self.fail = fail
+        self.writes = []
+
+    def get_orders(self, status="all", after=None, limit=500):
+        if self.fail:
+            raise RuntimeError("synthetic broker read failure")
+        return list(self.orders)
+
+    def get_order_by_client_order_id(self, coid):
+        if self.fail:
+            raise RuntimeError("synthetic broker read failure")
+        return next((o for o in self.orders if o["client_order_id"] == coid), None)
+
+    def get_positions(self):
+        if self.fail:
+            raise RuntimeError("synthetic broker read failure")
+        return list(self.positions)
+
+    def submit_market_order(self, *a, **k):
+        self.writes.append(("submit", a, k))
+        raise AssertionError("order submitted during reconciliation")
+
+
+class TestFillReconciliation(unittest.TestCase):
+    def test_filled_entries_take_actual_fill_and_keep_estimate(self):
+        st = _synthetic_state()
+        orders = {
+            "horsey-p3-20261228-IWM-buy-1": _border("horsey-p3-20261228-IWM-buy-1", "IWM", "buy", 10, "filled", 10, 100.25),
+            "horsey-p3-20261228-QQQ-buy-1": _border("horsey-p3-20261228-QQQ-buy-1", "QQQ", "buy", 5, "filled", 5, 201.5),
+        }
+        P3.reconcile_state_with_broker(st, orders, [
+            {"symbol": "IWM", "asset_class": "us_equity", "qty": "10", "side": "long"},
+            {"symbol": "QQQ", "asset_class": "us_equity", "qty": "5", "side": "long"},
+        ])
+        iwm, qqq = st["positions"]["IWM"], st["positions"]["QQQ"]
+        self.assertEqual(iwm["order_status"], "filled")
+        self.assertEqual(iwm["entry_price"], 100.25)
+        self.assertEqual(iwm["entry_price_est"], 100.00)
+        self.assertEqual(iwm["filled_qty"], 10)
+        self.assertEqual(iwm["cost_basis"], 1002.5)
+        self.assertEqual(qqq["entry_price"], 201.5)
+        self.assertEqual(qqq["entry_price_est"], 200.00)
+        self.assertEqual(st["orders_by_date"]["2026-12-28"]["horsey-p3-20261228-IWM-buy-1"]["status"], "filled")
+        # Idempotent: second pass changes nothing material.
+        snap = json.loads(json.dumps(st))
+        P3.reconcile_state_with_broker(st, orders, [])
+        for sym in ("IWM", "QQQ"):
+            self.assertEqual(st["positions"][sym], snap["positions"][sym])
+        self.assertEqual(st["realized_pnl"], 0.0)
+
+    def test_partial_working_canceled_and_rejected_entries(self):
+        st = _synthetic_state()
+        st["positions"]["SPY"] = {"symbol": "SPY", "sleeve": "S2", "rule": "pdh", "qty": 3,
+                                  "entry_date": "2026-12-28", "entry_price": 300.0, "order_status": "pending_new"}
+        st["orders_by_date"]["2026-12-28"]["horsey-p3-20261228-SPY-buy-1"] = {
+            "symbol": "SPY", "side": "buy", "qty": 3, "status": "pending_new"}
+        orders = {
+            # partial fill still working
+            "horsey-p3-20261228-IWM-buy-1": _border("horsey-p3-20261228-IWM-buy-1", "IWM", "buy", 10, "partially_filled", 4, 100.1),
+            # still working, nothing filled -> keep estimate
+            "horsey-p3-20261228-QQQ-buy-1": _border("horsey-p3-20261228-QQQ-buy-1", "QQQ", "buy", 5, "accepted", 0, None),
+            # rejected with zero fill -> removed
+            "horsey-p3-20261228-SPY-buy-1": _border("horsey-p3-20261228-SPY-buy-1", "SPY", "buy", 3, "rejected", 0, None),
+        }
+        P3.reconcile_state_with_broker(st, orders, None)
+        self.assertEqual(st["positions"]["IWM"]["qty"], 4)
+        self.assertEqual(st["positions"]["IWM"]["entry_price"], 100.1)
+        self.assertEqual(st["positions"]["IWM"]["order_status"], "partially_filled")
+        self.assertEqual(st["positions"]["QQQ"]["qty"], 5)
+        self.assertEqual(st["positions"]["QQQ"]["entry_price"], 200.00)
+        self.assertEqual(st["positions"]["QQQ"]["order_status"], "accepted")
+        self.assertNotIn("SPY", st["positions"])
+
+    def test_canceled_after_partial_fill_keeps_filled_shares(self):
+        st = _synthetic_state()
+        orders = {
+            "horsey-p3-20261228-IWM-buy-1": _border("horsey-p3-20261228-IWM-buy-1", "IWM", "buy", 10, "canceled", 6, 100.3),
+            "horsey-p3-20261228-QQQ-buy-1": _border("horsey-p3-20261228-QQQ-buy-1", "QQQ", "buy", 5, "expired", 0, None),
+        }
+        P3.reconcile_state_with_broker(st, orders, None)
+        self.assertEqual(st["positions"]["IWM"]["qty"], 6)
+        self.assertEqual(st["positions"]["IWM"]["entry_price"], 100.3)
+        self.assertNotIn("QQQ", st["positions"])
+
+    def test_exit_fill_updates_realized_pnl_and_failed_exit_restores(self):
+        st = _synthetic_state()
+        st["positions"] = {}
+        st["orders_by_date"]["2026-12-29"] = {
+            "horsey-p3-20261229-IWM-sell-1": {"symbol": "IWM", "side": "sell", "qty": 10, "status": "pending_new"},
+            "horsey-p3-20261229-QQQ-sell-1": {"symbol": "QQQ", "side": "sell", "qty": 5, "status": "pending_new"},
+        }
+        st["pending_exits"] = {
+            "horsey-p3-20261229-IWM-sell-1": {"client_order_id": "horsey-p3-20261229-IWM-sell-1", "symbol": "IWM",
+                "qty": 10, "entry_price": 100.25, "pnl_booked_est": 5.0,
+                "position": {"symbol": "IWM", "qty": 10, "entry_price": 100.25, "entry_date": "2026-12-28", "rule": "pdh", "sleeve": "S1"}},
+            "horsey-p3-20261229-QQQ-sell-1": {"client_order_id": "horsey-p3-20261229-QQQ-sell-1", "symbol": "QQQ",
+                "qty": 5, "entry_price": 201.5, "pnl_booked_est": -2.0,
+                "position": {"symbol": "QQQ", "qty": 5, "entry_price": 201.5, "entry_date": "2026-12-28", "rule": "pdh", "sleeve": "S4"}},
+        }
+        st["realized_pnl"] = 3.0
+        st["closed_trades_count"] = 2
+        orders = {
+            "horsey-p3-20261229-IWM-sell-1": _border("horsey-p3-20261229-IWM-sell-1", "IWM", "sell", 10, "filled", 10, 101.25),
+            "horsey-p3-20261229-QQQ-sell-1": _border("horsey-p3-20261229-QQQ-sell-1", "QQQ", "sell", 5, "canceled", 0, None),
+        }
+        P3.reconcile_state_with_broker(st, orders, None)
+        # IWM exit: actual pnl = 10 * (101.25 - 100.25) = 10.00 vs booked 5.00 -> +5
+        # QQQ exit canceled unfilled: booked -2.00 reversed -> +2; position restored
+        self.assertAlmostEqual(st["realized_pnl"], 10.0)
+        self.assertIn("QQQ", st["positions"])
+        self.assertEqual(st["positions"]["QQQ"]["qty"], 5)
+        self.assertNotIn("IWM", st["positions"])
+        self.assertEqual(st["closed_trades_count"], 1)
+        snap = json.loads(json.dumps(st))
+        P3.reconcile_state_with_broker(st, orders, None)
+        self.assertEqual(st["realized_pnl"], snap["realized_pnl"])
+        self.assertEqual(st["positions"], snap["positions"])
+        self.assertEqual(st["closed_trades_count"], snap["closed_trades_count"])
+
+    def test_lookup_failure_raises_and_readonly_wrapper_blocks_orders(self):
+        b = ReconcileBroker([], fail=True)
+        with self.assertRaises(P3.BrokerLookupError):
+            P3.reconcile_from_broker(P3.ReadOnlyPaperBroker(b), _synthetic_state())
+        ro = P3.ReadOnlyPaperBroker(ReconcileBroker([]))
+        with self.assertRaises(P3.PaperOnlyError):
+            ro.submit_market_order("IWM", 1, "buy", "horsey-p3-20261229-IWM-buy-1")
+        with self.assertRaises(P3.PaperOnlyError):
+            ro.cancel_order("x")
+
+    def test_reconcile_only_cli_writes_state_and_never_orders(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = P3.default_run_dir(root)
+            run_dir.mkdir(parents=True)
+            (run_dir / "state.json").write_text(json.dumps(_synthetic_state()), encoding="utf-8")
+            broker = ReconcileBroker(
+                [
+                    _border("horsey-p3-20261228-IWM-buy-1", "IWM", "buy", 10, "filled", 10, 100.25),
+                    _border("horsey-p3-20261228-QQQ-buy-1", "QQQ", "buy", 5, "filled", 5, 201.5),
+                ],
+                positions=[{"symbol": "IWM", "asset_class": "us_equity", "qty": "10", "side": "long"},
+                           {"symbol": "QQQ", "asset_class": "us_equity", "qty": "5", "side": "long"}],
+            )
+            orig_load, orig_client = P3.load_alpaca_env, P3.AlpacaPaperClient
+            P3.load_alpaca_env = lambda root=None: {"key_id": "x", "secret": "y", "base_url": P3.ALPACA_PAPER_HOST}
+            P3.AlpacaPaperClient = lambda *a, **k: broker
+            try:
+                rc = P3.run_cli(["--reconcile-only", "--root", str(root)])
+            finally:
+                P3.load_alpaca_env, P3.AlpacaPaperClient = orig_load, orig_client
+            self.assertEqual(rc, 0)
+            self.assertEqual(broker.writes, [])
+            st = json.loads((run_dir / "state.json").read_text())
+            self.assertEqual(st["positions"]["IWM"]["entry_price"], 100.25)
+            self.assertEqual(st["positions"]["IWM"]["order_status"], "filled")
+            self.assertEqual(st["positions"]["QQQ"]["entry_price_est"], 200.00)
+
+    def test_reconcile_runs_before_exit_evaluation_and_dry_run_does_not_write(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = P3.default_run_dir(root)
+            run_dir.mkdir(parents=True)
+            (run_dir / "state.json").write_text(json.dumps(_synthetic_state()), encoding="utf-8")
+            before = (run_dir / "state.json").read_text()
+            seen = {}
+            orig_eval = P3.evaluate_p3_session
+
+            def spy_eval(bars, positions):
+                seen["positions"] = json.loads(json.dumps(positions))
+                return {"session_date": "2026-12-29", "bar_summary": {}, "held_positions": [], "planned_exits": [],
+                        "planned_entries": [], "sw60_paused_skips": [], "entry_skips": [], "sw60_table": []}
+
+            broker = ReconcileBroker([
+                _border("horsey-p3-20261228-IWM-buy-1", "IWM", "buy", 10, "filled", 10, 100.25),
+                _border("horsey-p3-20261228-QQQ-buy-1", "QQQ", "buy", 5, "filled", 5, 201.5),
+            ])
+            import pandas as pd
+            patches = {
+                "load_alpaca_env": lambda root=None: {"key_id": "x", "secret": "y", "base_url": P3.ALPACA_PAPER_HOST},
+                "AlpacaPaperClient": lambda *a, **k: broker,
+                "evaluate_p3_session": spy_eval,
+                "check_market_session_guard": lambda **k: {"allowed": True, "status": "ok", "session_open_ct": "08:30",
+                                                           "session_close_ct": "15:00", "is_early_close": False, "reason": "t"},
+            }
+            broker.get_calendar_entries = lambda s, e: [{"date": "2026-12-29"}]
+            broker.get_snapshots = lambda syms, feed="iex": {}
+            broker.get_daily_bars = lambda sym, start, end, feed="iex": []
+            saved = {k: getattr(P3, k) for k in patches}
+            orig_prep = P3.prepare_bars_df
+            P3.prepare_bars_df = lambda *a, **k: pd.DataFrame()
+            for k, v in patches.items():
+                setattr(P3, k, v)
+            try:
+                rc = P3.run_cli(["--dry-run", "--json", "--as-of", "2026-12-29", "--root", str(root)])
+            finally:
+                for k, v in saved.items():
+                    setattr(P3, k, v)
+                P3.prepare_bars_df = orig_prep
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen["positions"]["IWM"]["entry_price"], 100.25)
+            self.assertEqual(seen["positions"]["IWM"]["order_status"], "filled")
+            self.assertEqual((run_dir / "state.json").read_text(), before, "dry-run must not mutate state")
+            self.assertEqual(broker.writes, [])
+
+    def test_reconcile_failure_fails_closed_in_dry_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = P3.default_run_dir(root)
+            run_dir.mkdir(parents=True)
+            (run_dir / "state.json").write_text(json.dumps(_synthetic_state()), encoding="utf-8")
+            before = (run_dir / "state.json").read_text()
+            broker = ReconcileBroker([], fail=True)
+            broker.get_calendar_entries = lambda s, e: [{"date": "2026-12-29"}]
+            broker.get_snapshots = lambda syms, feed="iex": {}
+            broker.get_daily_bars = lambda sym, start, end, feed="iex": []
+            saved = {k: getattr(P3, k) for k in ("load_alpaca_env", "AlpacaPaperClient", "check_market_session_guard", "prepare_bars_df")}
+            import pandas as pd
+            P3.load_alpaca_env = lambda root=None: {"key_id": "x", "secret": "y", "base_url": P3.ALPACA_PAPER_HOST}
+            P3.AlpacaPaperClient = lambda *a, **k: broker
+            P3.check_market_session_guard = lambda **k: {"allowed": True, "status": "ok", "session_open_ct": None,
+                                                         "session_close_ct": None, "is_early_close": False, "reason": "t"}
+            P3.prepare_bars_df = lambda *a, **k: pd.DataFrame()
+            try:
+                rc = P3.run_cli(["--dry-run", "--as-of", "2026-12-29", "--root", str(root)])
+                rc2 = P3.run_cli(["--reconcile-only", "--root", str(root)])
+            finally:
+                for k, v in saved.items():
+                    setattr(P3, k, v)
+            self.assertEqual(rc, 2)
+            self.assertEqual(rc2, 2)
+            self.assertEqual((run_dir / "state.json").read_text(), before)
+            self.assertEqual(broker.writes, [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
