@@ -489,7 +489,13 @@ def overnight_futures(intra,tracker_date,cutoff_ct=dt.time(8,20),now=None):
     start=dt.datetime.combine(pdate,dt.time(17,0),CT).astimezone(NY)  # Globex reopen (weekends: next bar is Sunday 17:00 CT)
     win=df[(df.index>=start)&(df.index<end)]
     if win.empty:return dict(out,ref=ref,ref_time_ct=(ref_t+pd.Timedelta(minutes=1)).astimezone(CT).isoformat(),window_start_ct=start.astimezone(CT).isoformat(),status='unavailable_no_overnight_bars')
-    li=win.Low.astype(float).idxmin();low=float(win.Low.loc[li]);hi_i=win.High.astype(float).idxmax();last=win.iloc[-1];p=float(last.Close)
+    win=win.copy()
+    for col in ['High','Low']:
+        win[col]=pd.to_numeric(win[col],errors='coerce').astype(float)
+        win.loc[~np.isfinite(win[col])|(win[col]<=0),col]=np.nan
+    if win.Low.notna().sum()==0 or win.High.notna().sum()==0:
+        return dict(out,ref=ref,ref_time_ct=(ref_t+pd.Timedelta(minutes=1)).astimezone(CT).isoformat(),window_start_ct=start.astimezone(CT).isoformat(),status='unavailable_no_valid_overnight_range')
+    li=win.Low.idxmin();low=float(win.Low.loc[li]);hi_i=win.High.idxmax();last=win.iloc[-1];p=float(last.Close)
     o=dict(out,ref=ref,ref_time_ct=(ref_t+pd.Timedelta(minutes=1)).astimezone(CT).isoformat(),window_start_ct=win.index[0].astimezone(CT).isoformat(),low=low,low_time_ct=li.astimezone(CT).isoformat(),high=float(win.High.loc[hi_i]),high_time_ct=hi_i.astimezone(CT).isoformat(),p0820=p,
            p0820_time_ct=(win.index[-1]+pd.Timedelta(minutes=1)).astimezone(CT).isoformat(),gap_dollars=p-ref,gap_pct=(p/ref-1)*100,
            status='ok' if end>=cutoff else 'partial_before_0820')
@@ -625,6 +631,230 @@ def tracker_md_lines(g,fmt):
     L+=[f"- Futures: {FUT_LABEL}. Regime rule: {g.get('regime_rule')}; 45D regime: {g.get('regime_45d')}"]
     return L
 
+# ------------------------------------------------------------------ Futures feed fallbacks (Dec 30 2026)
+def copy_history_metadata(t,notes=None,sym=None):
+    """Copy metadata without letting the unused, lazily loaded tradingPeriods field discard valid prices."""
+    raw=t.history_metadata
+    try:return dict(raw)
+    except KeyError as e:
+        if e.args!=('tradingPeriods',):raise
+        out={}
+        for k in raw.keys():
+            if k=='tradingPeriods':continue
+            out[k]=raw[k]
+        if notes is not None:notes.append({'symbol':sym,'part':'metadata','source':'yfinance history metadata','reason':"KeyError 'tradingPeriods'; optional metadata omitted"})
+        return out
+
+def parse_yahoo_chart(payload,sym,interval):
+    """Parse Yahoo chart v8 bars directly; tradingPeriods is not required."""
+    chart=(payload or {}).get('chart') or {}
+    if chart.get('error'):raise ValueError(f"Yahoo chart error: {chart['error']}")
+    results=chart.get('result') or []
+    if not results:raise ValueError('Yahoo chart returned no result')
+    res=results[0];raw=dict(res.get('meta') or {})
+    if raw.get('symbol') and str(raw['symbol']).upper()!=sym.upper():raise ValueError(f"Yahoo chart symbol mismatch: {raw.get('symbol')} != {sym}")
+    gran=raw.get('dataGranularity')
+    if gran and gran!=interval:raise ValueError(f'Yahoo chart interval mismatch: {gran} != {interval}')
+    tz=ZoneInfo(raw.get('exchangeTimezoneName') or 'America/New_York')
+    meta={k:v for k,v in raw.items() if k!='tradingPeriods'}
+    for k in ['regularMarketTime','firstTradeDate']:
+        if isinstance(meta.get(k),(int,float)) and not isinstance(meta.get(k),bool):
+            meta[k]=pd.to_datetime(meta[k],unit='s',utc=True).tz_convert(tz)
+    ts=res.get('timestamp') or []
+    cols=['Open','High','Low','Close','Volume']
+    if not ts:
+        idx=pd.DatetimeIndex([],tz=tz,name='Date' if interval=='1d' else 'Datetime')
+        df=pd.DataFrame({c:pd.Series(dtype=float) for c in cols},index=idx)
+    else:
+        quotes=(res.get('indicators') or {}).get('quote') or []
+        if not quotes:raise ValueError('Yahoo chart has timestamps but no quotes')
+        q=quotes[0];data={}
+        for c in cols:
+            v=q.get(c.lower())
+            if v is None:
+                if c!='Volume':raise ValueError(f'Yahoo chart missing {c.lower()}')
+                v=[None]*len(ts)
+            if len(v)!=len(ts):raise ValueError(f'Yahoo chart {c.lower()} length mismatch')
+            data[c]=pd.to_numeric(pd.Series(v,dtype=object),errors='coerce').to_numpy(dtype=float)
+        idx=pd.to_datetime(ts,unit='s',utc=True).tz_convert(tz)
+        if interval=='1d':idx=idx.normalize()
+        idx.name='Date' if interval=='1d' else 'Datetime'
+        df=pd.DataFrame(data,index=idx)
+    df=df.replace([np.inf,-np.inf],np.nan)
+    # Yahoo inserts empty rows while Globex is closed. Never forward-fill them.
+    df=df[df[['Open','High','Low','Close']].notna().any(axis=1)]
+    df=df[~df.index.duplicated(keep='last')].sort_index()
+    df['Dividends']=0.0;df['Stock Splits']=0.0
+    if interval=='1d':df['Adj Close']=df['Close']
+    if df['Volume'].notna().all():df['Volume']=df['Volume'].astype('int64')
+    return df,meta
+
+def yahoo_chart_direct(sym,interval,period):
+    """Free public Yahoo chart endpoint, trying two hosts. Used only for futures fallbacks."""
+    from urllib.parse import quote as urlquote
+    params={'range':period,'interval':interval,'includePrePost':'true','events':'div,splits'}
+    failures=[]
+    for host in ['query1','query2']:
+        url=f'https://{host}.finance.yahoo.com/v8/finance/chart/{urlquote(sym,safe="")}'
+        try:
+            if host=='query1':
+                r=requests.get(url,params=params,headers={'User-Agent':'Mozilla/5.0'},timeout=20)
+                r.raise_for_status();payload=r.json()
+            else:
+                from yfinance.data import YfData
+                payload=YfData().get_raw_json(url,params=params,timeout=20)
+            df,meta=parse_yahoo_chart(payload,sym,interval)
+            if not df.empty:return df,meta
+            failures.append(f'{host}: no bars')
+        except Exception as e:failures.append(f'{host}: {e!r}')
+    raise ValueError('; '.join(failures))
+
+def _futures_valid(df,now=None):
+    if df is None or getattr(df,'empty',True) or 'Close' not in df:return None
+    c=pd.to_numeric(df['Close'],errors='coerce').astype(float)
+    mask=np.isfinite(c)&(c>0)
+    if now is not None:mask=mask&pd.Series(_ny_index(df)<=pd.Timestamp(now),index=df.index)
+    d=df[mask.to_numpy()]
+    return d if not d.empty else None
+
+def futures_intraday_current(df,now):
+    """True when minute data includes the current Globex session and the prior cash-close reference."""
+    d=_futures_valid(df,now)
+    if d is None:return False
+    ct=ZoneInfo('America/Chicago');l=pd.Timestamp(now).tz_convert(ct)
+    day=l.date()
+    if l.time()<dt.time(17,0):day-=dt.timedelta(days=1)
+    while day.weekday() in (4,5):day-=dt.timedelta(days=1)  # weekend: Friday session opened Thursday
+    start=pd.Timestamp(dt.datetime.combine(day,dt.time(17,0),ct))
+    idx=_ny_index(d)
+    if idx[-1]<start and l-start>=pd.Timedelta(minutes=30):return False
+    # The pre-open tracker needs the previous cash session's 3:00 PM CT reference.
+    prior=idx[(idx.date<l.date())&(idx.time<dt.time(16,0))]
+    if not len(prior):return False
+    pdate=prior[-1].date();ref=prior[-1]
+    if ref.time()<dt.time(15,50):
+        # Early-close days can end before 15:50 ET; a different request cannot supply a missing reference.
+        if pdate.isoformat() not in NYSE_EARLY_CLOSES.get(pdate.year,set()):return False
+    return True
+
+def fetch_futures_live(sym,now,notes,errors):
+    """Fetch daily, metadata and full-Globex minute bars independently for one futures symbol."""
+    note_add=lambda part,source,reason:notes.append({'symbol':sym,'part':part,'source':source,'reason':reason})
+    t=None;h=None;meta={}
+    try:
+        t=yf.Ticker(sym);h=t.history(period='2y',auto_adjust=False,timeout=20)
+        if h is None or h.empty:raise ValueError('empty daily history')
+    except Exception as e:
+        h=None;daily_error=repr(e)
+        try:
+            h,meta=yahoo_chart_direct(sym,'1d','2y')
+            note_add('daily','yahoo chart v8 direct 2y 1d',daily_error)
+        except Exception as e2:
+            h=None;errors.append({'source':'yfinance','symbol':sym,'part':'daily','error':f'daily data unavailable: {daily_error}; direct fallback: {e2!r}'})
+    else:
+        try:meta=copy_history_metadata(t,notes,sym)
+        except Exception as e:
+            meta={};errors.append({'source':'yfinance metadata','symbol':sym,'error':repr(e)})
+
+    attempts=[];candidates=[]
+    def yfa(period,primary=False):
+        tk=t if primary and t is not None else yf.Ticker(sym)
+        df=tk.history(period=period,interval='1m',prepost=True,timeout=20)
+        m={}
+        if primary and _finite_pos(meta.get('regularMarketPrice')) is not None:return df,m
+        try:m=copy_history_metadata(tk)
+        except Exception:pass
+        return df,m
+    sources=[
+        ('yfinance 5d 1m prepost',lambda:yfa('5d',True)),
+        ('yfinance 7d 1m prepost',lambda:yfa('7d')),
+        ('yahoo chart v8 direct 7d 1m',lambda:yahoo_chart_direct(sym,'1m','7d')),
+        ('yahoo chart v8 direct 5d 1m',lambda:yahoo_chart_direct(sym,'1m','5d')),
+    ]
+    intra=None;selected=None;selected_meta={}
+    for name,fn in sources:
+        try:
+            df,m=fn()
+            valid=_futures_valid(df,now)
+            if valid is None:
+                attempts.append(f'{name}: no valid bars');continue
+            df=df[_ny_index(df)<=pd.Timestamp(now)].sort_index()
+            candidates.append((_ny_index(valid)[-1],name,df,m))
+            if futures_intraday_current(df,now):
+                intra=df;selected=name;selected_meta=m;break
+            attempts.append(f'{name}: missing current overnight or prior cash-close bars (last {str(_ny_index(valid)[-1])})')
+        except Exception as e:attempts.append(f'{name}: {e!r}')
+    if intra is None and candidates:
+        # Keep actual returned bars, but mark the incomplete feed explicitly.
+        _,selected,intra,selected_meta=max(candidates,key=lambda x:x[0])
+        errors.append({'source':'futures intraday','symbol':sym,'error':'incomplete intraday data; '+ '; '.join(attempts)})
+    elif intra is None:
+        errors.append({'source':'futures intraday','symbol':sym,'error':'intraday data unavailable; '+ '; '.join(attempts)})
+    if intra is not None and selected!=sources[0][0]:
+        note_add('intraday',selected,'; '.join(attempts))
+
+    # Use a newer quote from the intraday response only if the daily quote is missing or older.
+    def qtime(m):
+        try:
+            v=(m or {}).get('regularMarketTime')
+            if v in (None,'','None'):return None
+            x=pd.Timestamp(v)
+            return x.tz_localize(UTC) if x.tzinfo is None else x
+        except Exception:return None
+    if h is None and selected_meta:meta=dict(selected_meta)
+    elif selected_meta and _finite_pos(selected_meta.get('regularMarketPrice')) is not None:
+        a_,b_=qtime(meta),qtime(selected_meta)
+        if b_ is not None and (a_ is None or _finite_pos(meta.get('regularMarketPrice')) is None or b_>a_):
+            meta=dict(meta)
+            for k in ['regularMarketPrice','regularMarketTime','fulldayChange','regularMarketChangePercent']:
+                meta[k]=selected_meta.get(k)
+            note_add('quote',selected,'intraday response supplied a newer or previously missing quote')
+    if _finite_pos(meta.get('regularMarketPrice')) is None:
+        meta=dict(meta);meta['regularMarketPrice']=None
+        errors.append({'source':'futures quote','symbol':sym,'error':'futures quote unavailable'})
+    return h,meta,intra
+
+def sanitize_futures_daily(h,intra,asof):
+    """Yahoo can return zero Open/High/Low for futures daily bars. Replace only missing fields
+    with corresponding observed values from that same Globex session, otherwise leave them null."""
+    if h is None or h.empty:return h,[]
+    h=h.copy();notes=[]
+    for c in ['Open','High','Low']:h[c]=h[c].astype(float)
+    for ix in h.index:
+        bad=[c for c in ['Open','High','Low'] if _finite_pos(h.at[ix,c]) is None]
+        if not bad:continue
+        bars=None
+        if intra is not None and not intra.empty:
+            end=dt.datetime.combine(ix.date(),dt.time(17),NY);start=end-dt.timedelta(hours=23)
+            idx=_ny_index(intra);bars=intra[(idx>=start)&(idx<end)]
+            bars=_futures_valid(bars)
+        used=[]
+        for c in bad:
+            val=None
+            if bars is not None and not bars.empty and idx_start_available(bars,start):
+                series=pd.to_numeric(bars[c],errors='coerce').astype(float)
+                series=series[np.isfinite(series)&(series>0)]
+                if not series.empty:
+                    if c=='Open':val=_finite_pos(bars.Open.iloc[0])
+                    elif c=='High':val=_finite_pos(series.max())
+                    else:val=_finite_pos(series.min())
+            h.at[ix,c]=val if val is not None else np.nan
+            if val is not None:used.append(c)
+        # The same incomplete daily response also carries zero volume; use the observed minute-bar sum.
+        if _finite_pos(h.at[ix,'Volume']) is None:
+            bad.append('Volume')
+            if bars is not None and not bars.empty and idx_start_available(bars,start) and 'Volume' in bars:
+                vs=pd.to_numeric(bars['Volume'],errors='coerce').astype(float)
+                total=float(vs[np.isfinite(vs)&(vs>=0)].sum())
+                if total>0:
+                    h['Volume']=h['Volume'].astype(float);h.at[ix,'Volume']=total;used.append('Volume')
+        if ix.date()==asof or used:
+            notes.append({'session':ix.date().isoformat(),'missing_yahoo_fields':bad,'derived_from_minute_bars':used,'unavailable':[c for c in bad if c not in used]})
+    return h,notes
+
+def idx_start_available(bars,start):
+    return _ny_index(bars)[0]<=pd.Timestamp(start)+pd.Timedelta(minutes=5)
+
 def main():
     ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--asof');ap.add_argument('--offline',action='store_true');ap.add_argument('--data-dir',default='/workspace/spy_gamma_data');ap.add_argument('--output',default='/workspace/spy_gamma_snapshot.json');ap.add_argument('--summary',default='/workspace/spy_gamma_summary.md');ap.add_argument('--rate',type=float,default=.04);ap.add_argument('--dividend-yield',type=float,default=.012);ap.add_argument('--headlines-json',default='/workspace/spy_gamma_headlines.json');ap.add_argument('--history-jsonl',default='/workspace/horsey/history/timeseries.jsonl');a=ap.parse_args()
     now=dt.datetime.now(UTC);local=now.astimezone(NY);asof=dt.date.fromisoformat(a.asof) if a.asof else local.date() if local.hour>=16 else local.date()-dt.timedelta(days=1)
@@ -642,18 +872,29 @@ def main():
                 print(msg,file=sys.stderr);errors.append({'source':url,'error':msg,'http_status':response.status_code});return None
             j=response.json();p.write_text(json.dumps(j));sources.append({'url':url,'retrieved_at':dt.datetime.now(UTC).isoformat(),'feed_timestamp':j.get('timestamp'),'sha256':hashlib.sha256(response.content).hexdigest()});return j
         except Exception as e:errors.append({'source':url,'error':str(e)});return None
+    futures_fetch_notes=[]
     def yf_fetch(s):
         p=directory/('yf_'+key(s)+'_history.json');mp=directory/('yf_'+key(s)+'_meta.json');ip=directory/('yf_'+key(s)+'_intraday.json')
         try:
             if a.offline:
                 h=pd.read_json(p,orient='table');meta=json.loads(mp.read_text()) if mp.exists() else {};intra=pd.read_json(ip,orient='table') if ip.exists() else None
             else:
-                t=yf.Ticker(s);h=t.history(period='2y',auto_adjust=False,timeout=20);meta=dict(t.history_metadata);intra=None
+                if s.endswith('=F'):
+                    local_notes=[]
+                    h,meta,intra=fetch_futures_live(s,now,local_notes,errors)
+                    futures_fetch_notes.extend(local_notes)
+                    # Cache only data actually retrieved in this run.
+                    if h is not None:h.to_json(p,orient='table',date_format='iso')
+                    mp.write_text(json.dumps(meta,default=str))
+                    if intra is not None:intra.to_json(ip,orient='table',date_format='iso')
+                    sources.append({'source':'Yahoo Finance via yfinance'+(' with fallback' if any(n['part'] in ('daily','intraday') for n in local_notes) else ''),
+                                    'symbol':s,'latest_daily_session':str(h.index[-1].date()) if h is not None and not h.empty else None,
+                                    'metadata_regular_market_time':str(meta.get('regularMarketTime')),'retrieved_at':now.isoformat()})
+                    return s,h,meta,intra
+                t=yf.Ticker(s);h=t.history(period='2y',auto_adjust=False,timeout=20);meta=copy_history_metadata(t,futures_fetch_notes,s);intra=None
                 if h.empty:raise ValueError('empty daily history')
                 h.to_json(p,orient='table',date_format='iso');mp.write_text(json.dumps(meta,default=str))
-                if s.endswith('=F'):
-                    intra=t.history(period='5d',interval='1m',prepost=True,timeout=20);intra.to_json(ip,orient='table',date_format='iso')
-                elif s=='SPY':
+                if s=='SPY':
                     try:
                         b5=t.history(period='60d',interval='5m',prepost=False,timeout=20);b5.to_json(directory/'yf_SPY_5m.json',orient='table',date_format='iso')
                     except Exception as e:errors.append({'source':'yfinance 5m','symbol':s,'error':str(e)})
@@ -700,6 +941,16 @@ def main():
                 ix=matches[-1]
                 for col,val in [('Open',float(bars.Open.iloc[0])),('High',float(bars.High.max())),('Low',float(bars.Low.min())),('Close',close),('Volume',int(bars.Volume.sum()))]:h.loc[ix,col]=val
             ys[sym]=(h,meta,intra)
+    # Never publish Yahoo's zero-valued futures daily Open/High/Low as real prices.
+    futures_daily_notes={}
+    for sym in ['ES=F','NQ=F','RTY=F']:
+        h,meta,intra=ys[sym]
+        if h is None or h.empty:continue
+        try:
+            h,n=sanitize_futures_daily(h,intra,asof);ys[sym]=(h,meta,intra)
+            if n:futures_daily_notes[sym]=n
+        except Exception as e:
+            errors.append({'source':'futures daily normalization','symbol':sym,'error':repr(e)})
     # Repair a NaN/missing Yahoo Close on the expected completed session from a date-verified source.
     bar_repairs=[]
     for s_ in SYMS:
@@ -866,6 +1117,11 @@ def main():
             if not bars.empty:
                 price=float(bars.Close.iloc[-1]);base=m.get('close');entry['overnight']={'latest':price,'timestamp':str(bars.index[-1]),'high':float(bars.High.max()),'low':float(bars.Low.min()),'open':float(bars.Open.iloc[0]),'volume':int(bars.Volume.sum()) if bars.Volume.sum()>0 else None,'change_vs_completed_daily_close_pct':(price/base-1)*100 if base else None,'reference_close':base,'reference_type':'Yahoo completed daily close; not certified settlement'}
             else:entry['overnight_status']='unavailable_no_bars_since_18_ET; do not infer Globex bias from stale prior-session data'
+        sn=sorted([n for n in futures_fetch_notes if n.get('symbol')==s],key=lambda n:n.get('part',''))
+        if sn:entry['feed_fallbacks']=sn
+        if s in futures_daily_notes:entry['daily_field_repairs']=futures_daily_notes[s]
+        if not a.offline and (intra is None or intra.empty):
+            entry['overnight_status']='unavailable_no_intraday_bars'
         futures[s]=entry
     try:gamma_tracker=build_gamma_tracker(options,spy,assets,ys,now,a.history_jsonl,asof)
     except Exception as e:errors.append({'source':'gamma_tracker','error':str(e)});gamma_tracker={'status':'error','error':str(e)}
@@ -886,7 +1142,7 @@ def main():
         wanted={asof.isoformat()}
         if live_session: wanted.add(live_session.isoformat())
         headlines=[x for x in json.loads(Path(a.headlines_json).read_text()) if x.get('session') in wanted]
-    result={'schema_version':'1.0','generated_at_utc':now.isoformat(),'requested_completed_session':asof.isoformat(),'live_quote_session':live_session.isoformat() if live_session else None,'spy_regular_close':spy.get('regular_close',spy.get('close')),'replay_mode':a.offline,'spy':spy,'options_gex':options,'volatility':{'term_structure':term,'cboe_crosschecks':vol},'assets':assets,'futures':futures,'gamma_tracker':gamma_tracker,'intraday_feed':intraday_feed,'verified_headlines':headlines,'headlines_status':'dated manually verified public reporting; no automatic claim of verification' if headlines else 'unavailable; supply dated verified article metadata via --headlines-json','sources':sources,'data_normalizations':adjustments,'daily_bar_repairs':bar_repairs,'errors':errors,'methodology':{'sma':'arithmetic mean of last N unadjusted Close observations through completed session; source quotes snapped to 0.0001 to suppress Yahoo float32 artifacts; no dividends adjustment','returns':'close-to-close; 1, 5, 20 trading observations; split-adjusted Yahoo OHLC, dividends unadjusted','volume':'session shares / mean prior 20 completed sessions, excluding today; share volume is NOT signed fund flow','gamma_flip':'reprice all unexpired gammas at trial spot using frozen IV Black-Scholes; cumulative strike crossing separately named and is not a dealer zero-gamma spot','data_limits':'public delayed data; OI typically prior session and not verified intraday; rounded source gamma; actual dealer position unknown; no level independently validates actual dealer hedging','rate_and_dividend':'explicit configurable model assumptions, NOT measured market inputs'}}
+    result={'schema_version':'1.0','generated_at_utc':now.isoformat(),'requested_completed_session':asof.isoformat(),'live_quote_session':live_session.isoformat() if live_session else None,'spy_regular_close':spy.get('regular_close',spy.get('close')),'replay_mode':a.offline,'spy':spy,'options_gex':options,'volatility':{'term_structure':term,'cboe_crosschecks':vol},'assets':assets,'futures':futures,'gamma_tracker':gamma_tracker,'intraday_feed':intraday_feed,'verified_headlines':headlines,'headlines_status':'dated manually verified public reporting; no automatic claim of verification' if headlines else 'unavailable; supply dated verified article metadata via --headlines-json','sources':sources,'data_normalizations':adjustments,'daily_bar_repairs':bar_repairs,'futures_feed_fallbacks':futures_fetch_notes,'errors':errors,'methodology':{'sma':'arithmetic mean of last N unadjusted Close observations through completed session; source quotes snapped to 0.0001 to suppress Yahoo float32 artifacts; no dividends adjustment','returns':'close-to-close; 1, 5, 20 trading observations; split-adjusted Yahoo OHLC, dividends unadjusted','volume':'session shares / mean prior 20 completed sessions, excluding today; share volume is NOT signed fund flow','gamma_flip':'reprice all unexpired gammas at trial spot using frozen IV Black-Scholes; cumulative strike crossing separately named and is not a dealer zero-gamma spot','data_limits':'public delayed data; OI typically prior session and not verified intraday; rounded source gamma; actual dealer position unknown; no level independently validates actual dealer hedging','rate_and_dividend':'explicit configurable model assumptions, NOT measured market inputs'}}
     lines=['# SPY Gamma Structure & Regime Snapshot',f'Generated {now.isoformat()} | completed session {asof} | replay={a.offline}','', '| Symbol | Close | 1D % | 5D % | 20D % | Volume | Vol / prior20 | 200 SMA |','|---|---:|---:|---:|---:|---:|---:|---:|']
     fmt=lambda v,n=4:'NA' if v is None or not math.isfinite(float(v)) else f'{v:,.{n}f}'
     for s in SYMS:
