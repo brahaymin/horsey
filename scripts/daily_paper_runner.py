@@ -184,6 +184,7 @@ NO_PROGRESS_MIN = 75
 QUOTE_MAX_AGE_SEC = 60                # option quotes must be at most this old at arming (fail closed; CIO Dec 15)
 AFTERNOON = (13, 0)              # after 13:00 the target is the nearer of the level and +50%
 LOOP_SEC = 20
+LOOP_PAUSE_SEC = 300                 # a gap over 5 min between loop ticks = pause; backlog trigger bars are not entered
 
 # ---------------------------------------------------------------- real modules when present, stand-ins otherwise
 IMPL: Dict[str, str] = {}
@@ -1722,7 +1723,26 @@ class DailyPaperRunner:
         cutoff = at(self.session, *self.sched["no_new_risk"]).timestamp()
         dec = TI.authorize_entry(tid=cid, original=original, proposed=proposed, evidence=evidence, now_ts=now.timestamp(),
                                  ledger=self.ledger, expire_ts=cutoff,
-                                 min_bar_end_ts=max(cand.get("armed_ts") or 0, self.run_start_ts), log=self.log)
+                                 min_bar_end_ts=max(cand.get("armed_ts") or 0, self.run_start_ts), log=self.log,
+                                 max_trigger_age_sec=TI.TRIGGER_MAX_AGE_SEC)
+        if not dec.ok:
+            if dec.code == TI.EV_STALE_TRIGGER:
+                # tightening only: no order; the candidate stays armed and can enter on a later, fresh trigger bar
+                return None
+        resume = getattr(self, "pause_resume_ts", None)
+        if dec.ok and resume is not None:
+            try:
+                end = TI.bar_end_ts(evidence.get("bar") or {})
+            except Exception:
+                end = None
+            if end is None or end <= resume:
+                # after a detected loop pause, bars that closed before the loop resumed are backlog: never enter on them
+                self.log("ENTRY_BLOCKED_STALE_TRIGGER", tid=cid, bar_close_ct=(None if end is None else
+                         datetime.fromtimestamp(end, CT).isoformat(timespec="seconds")),
+                         age_sec=(None if end is None else round(now.timestamp() - end, 1)), limit_sec=TI.TRIGGER_MAX_AGE_SEC,
+                         pause_resume_ct=datetime.fromtimestamp(resume, CT).isoformat(timespec="seconds"),
+                         reason="trigger bar closed before the loop resumed after a pause; candidate stays armed for a fresh trigger bar")
+                return None
         if not dec.ok:
             if dec.code == TI.EV_SWAP_REFUSED:
                 TI.skip_no_fit(self.ledger, cid, dec.reason, self.log)
@@ -2244,6 +2264,12 @@ class DailyPaperRunner:
 
     # ------------------------------------------------------------ one loop
     def tick(self, now: datetime) -> dict:
+        prev = getattr(self, "_last_tick_ts", None)
+        if prev is not None and now.timestamp() - prev > LOOP_PAUSE_SEC:
+            # loop pause (e.g. the host was suspended): entries may only use bars that close after this resume
+            self.pause_resume_ts = now.timestamp()
+            self.log("LOOP_PAUSE_DETECTED", gap_sec=round(now.timestamp() - prev, 1), limit_sec=LOOP_PAUSE_SEC)
+        self._last_tick_ts = now.timestamp()
         self.now = now
         killed = RO.is_killed([self.run_dir], root=self.root)
         if killed and not self.st["kill_seen"]:

@@ -30,6 +30,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 BAR_SECONDS = 300
+# Trigger-bar freshness (Dec 30, 2026): a NEW entry may fire only on a trigger bar that closed recently.
+# Limit = one 5-minute bar interval + 90 s grace. In normal running the loop checks every ~20 s, so a freshly
+# closed bar is evaluated within about 20-60 s of its close (well inside 6.5 min). A bar older than one full
+# interval means at least one later 5-minute close has already happened, so the trigger no longer describes the
+# current market (Dec 29: bar closed 9:20, entry 10:08; Dec 30: bar closed 10:15, entry 10:39 after a loop pause).
+TRIGGER_FRESH_GRACE_SEC = 90
+TRIGGER_MAX_AGE_SEC = BAR_SECONDS + TRIGGER_FRESH_GRACE_SEC      # 390 s = 6.5 minutes
 
 # ledger states that can never be left once written
 TERMINAL_STATES = frozenset({"disarmed", "skipped", "expired", "invalidated", "entered", "cancelled", "voided"})
@@ -49,6 +56,7 @@ EV_TERMINAL = "ENTRY_REFUSED_TERMINAL_TICKET"
 EV_FALLBACK = "ENTRY_REFUSED_FALLBACK"
 EV_EXPIRED = "TICKET_EXPIRED"
 EV_DISARMED = "TICKET_DISARMED"
+EV_STALE_TRIGGER = "ENTRY_BLOCKED_STALE_TRIGGER"
 
 
 class TicketIntegrityError(RuntimeError):
@@ -337,12 +345,41 @@ def history_disarm(bars: Iterable[dict], *, after_ts: Optional[float], now_ts: f
 # ----------------------------------------------------------------------------------------------------------------------
 # the single entry gate
 # ----------------------------------------------------------------------------------------------------------------------
+def trigger_bar_freshness(bar: Optional[dict], now_ts: float, max_age_sec: float = TRIGGER_MAX_AGE_SEC) -> Tuple[bool, dict]:
+    """(fresh, info). info carries bar_close_ct, age_sec, limit_sec and reason. Missing/unparseable time = not fresh."""
+    try:
+        from zoneinfo import ZoneInfo
+        ct = ZoneInfo("America/Chicago")
+    except Exception:  # pragma: no cover
+        ct = timezone.utc
+    try:
+        if not bar or (bar.get("_dt") is None and bar.get("t") is None):
+            raise ValueError("no bar time")
+        end = bar_end_ts(bar)
+        if end != end:  # NaN
+            raise ValueError("NaN bar time")
+    except Exception:
+        return False, {"bar_close_ct": None, "age_sec": None, "limit_sec": float(max_age_sec),
+                       "reason": "trigger bar time missing or unparseable; entry blocked (fail closed)"}
+    age = float(now_ts) - end
+    info = {"bar_close_ct": datetime.fromtimestamp(end, ct).isoformat(timespec="seconds"), "age_sec": round(age, 1),
+            "limit_sec": float(max_age_sec)}
+    if age > float(max_age_sec):
+        info["reason"] = (f"trigger bar closed {info['bar_close_ct'][11:16]} CT, {age / 60:.1f} min before this check; "
+                          f"limit {float(max_age_sec) / 60:.1f} min. Candidate stays armed for a fresh trigger bar")
+        return False, info
+    return True, info
+
+
 def authorize_entry(*, tid: str, original: Any, proposed: Any, evidence: Optional[dict], now_ts: float,
                     ledger: Optional[TerminalLedger] = None, status: Optional[str] = None,
                     expire_ts: Optional[float] = None, fallback: bool = False,
                     min_bar_end_ts: Optional[float] = None,
-                    log: Optional[Callable[..., Any]] = None) -> Decision:
-    """Every entry (runner or engine) must pass this immediately before the order is built. Refusals are logged with
+                    log: Optional[Callable[..., Any]] = None,
+                    max_trigger_age_sec: Optional[float] = None) -> Decision:
+    """Every entry (runner or engine) must pass this immediately before the order is built.
+    max_trigger_age_sec: when set, the trigger bar must have closed no more than this many seconds before now_ts
+    (missing / unparseable bar time fails closed). The daily paper runner passes TRIGGER_MAX_AGE_SEC. Refusals are logged with
     the event names above. Order of checks: fallback -> terminal -> cutoff -> same contract -> closed-bar trigger."""
     def refuse(code: str, reason: str, **details: Any) -> Decision:
         if log:
@@ -385,6 +422,10 @@ def authorize_entry(*, tid: str, original: Any, proposed: Any, evidence: Optiona
             return refuse(code, why)
     if min_bar_end_ts is not None and bar_end_ts(bar) <= min_bar_end_ts:
         return refuse(EV_PRE_TRIGGER, "trigger bar closed before the ticket was armed / the runner started; it cannot fire the ticket")
+    if max_trigger_age_sec is not None:
+        fresh, info = trigger_bar_freshness(bar, now_ts, max_trigger_age_sec)
+        if not fresh:
+            return refuse(EV_STALE_TRIGGER, info.pop("reason"), **info)
     return Decision(True, "OK", "completed 5m close met the trigger", {"bar_end_ts": bar_end_ts(bar)})
 
 
