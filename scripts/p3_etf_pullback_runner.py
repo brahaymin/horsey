@@ -1257,7 +1257,7 @@ def execute_p3_session(
 
     if killed:
         actions.append({"action": "KILL_FLAG_SET_NO_ORDERS", "flag_path": killed.get("path")})
-        return {
+        blocked = {
             "mode": "execute_blocked_kill",
             "timestamp_ct": now_ct,
             "session_date": date_str,
@@ -1266,6 +1266,8 @@ def execute_p3_session(
             "actions": actions,
             "evaluation": evaluation,
         }
+        write_execute_run_record(run_dir, blocked, "SKIPPED_KILL")
+        return blocked
 
     broker_positions_raw = client.get_positions()
     broker_eq_pos = _broker_equity_positions(broker_positions_raw)
@@ -1806,6 +1808,28 @@ def format_report(run_result: Dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 # Main CLI
 # ---------------------------------------------------------------------------
+def write_execute_run_record(run_dir: Path, result: Dict[str, Any], status_label: str) -> Optional[str]:
+    """Persist a record for an --execute run that was skipped, blocked or failed.
+
+    Writes runs/<session>_<status>.json (never overwrites the normal runs/<session>.json of a
+    completed run) and updates latest.json with an explicit status. Never touches state.json.
+    Failures to write are reported, not raised."""
+    try:
+        rec = dict(result)
+        rec["status"] = status_label
+        rec["record_kind"] = "execute_not_completed"
+        rec["orders_submitted"] = int(rec.get("orders_submitted") or 0)
+        session = str(rec.get("session_date") or datetime.now(CT).date().isoformat())
+        stamp = datetime.now(CT).strftime("%H%M%S")
+        path = run_dir / "runs" / f"{session}_{status_label}_{stamp}.json"
+        save_json_atomic(path, rec)
+        save_json_atomic(run_dir / "latest.json", rec)
+        return str(path)
+    except Exception as exc:  # pragma: no cover - best effort
+        print(f"RUN_RECORD_WRITE_FAILED: {str(exc)[:200]}")
+        return None
+
+
 def run_cli(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="G-HYP-02 (P3) Three-ETF Pullback Paper Runner (Alpaca PAPER ONLY)"
@@ -1934,6 +1958,8 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
             "actions": [{"action": guard["status"].upper(), "reason": guard["reason"]}],
             "evaluation": None,
         }
+        if args.execute:
+            write_execute_run_record(run_dir, result, str(guard["status"]).upper() if str(guard["status"]).startswith("skipped") else "SKIPPED_" + str(guard["status"]).upper())
         if args.json:
             print(json.dumps(result, indent=2))
         else:
@@ -1971,6 +1997,8 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
             "evaluation": None,
         }
         print(f"RECONCILE_FAILED_FAIL_CLOSED: {exc}; no orders sent; state not modified")
+        if args.execute:
+            write_execute_run_record(run_dir, result, "RECONCILE_FAILED")
         if args.json:
             print(json.dumps(result, indent=2))
         else:
@@ -2011,5 +2039,39 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
     return 0
 
 
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    argv_list = list(sys.argv[1:] if argv is None else argv)
+    try:
+        return run_cli(argv_list)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        if "--execute" in argv_list and "--reconcile-only" not in argv_list:
+            root = DEFAULT_ROOT
+            if "--root" in argv_list:
+                i = argv_list.index("--root")
+                if i + 1 < len(argv_list):
+                    root = Path(argv_list[i + 1])
+            session = datetime.now(CT).date().isoformat()
+            if "--as-of" in argv_list:
+                i = argv_list.index("--as-of")
+                if i + 1 < len(argv_list):
+                    session = argv_list[i + 1]
+            write_execute_run_record(
+                default_run_dir(root),
+                {
+                    "mode": "execute_error",
+                    "timestamp_ct": datetime.now(CT).isoformat(timespec="seconds"),
+                    "session_date": session,
+                    "orders_submitted": 0,
+                    "skip_reason": f"{type(exc).__name__}: {str(exc)[:300]}",
+                    "actions": [{"action": "ERROR", "reason": f"{type(exc).__name__}: {str(exc)[:300]}"}],
+                    "evaluation": None,
+                },
+                "ERROR",
+            )
+        raise
+
+
 if __name__ == "__main__":
-    raise SystemExit(run_cli())
+    raise SystemExit(main())

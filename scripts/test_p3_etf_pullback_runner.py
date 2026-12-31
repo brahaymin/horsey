@@ -755,5 +755,120 @@ class TestFillReconciliation(unittest.TestCase):
             self.assertEqual(broker.writes, [])
 
 
+
+class TestExecuteRunRecords(unittest.TestCase):
+    """Skipped/blocked/failed --execute runs must leave a record. Synthetic fixtures only."""
+
+    def _root(self, td):
+        root = Path(td)
+        run_dir = P3.default_run_dir(root)
+        run_dir.mkdir(parents=True)
+        (run_dir / "state.json").write_text(json.dumps(_synthetic_state()), encoding="utf-8")
+        return root, run_dir
+
+    def _records(self, run_dir):
+        runs = run_dir / "runs"
+        return sorted(p.name for p in runs.iterdir()) if runs.exists() else []
+
+    def test_session_guard_skip_on_execute_writes_record(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, run_dir = self._root(td)
+            broker = ReconcileBroker([])
+            broker.get_calendar_entries = lambda s, e: [{"date": "2026-12-30"}]
+            broker.get_clock = lambda: {"is_open": False}
+            saved = {k: getattr(P3, k) for k in ("load_alpaca_env", "AlpacaPaperClient", "check_market_session_guard")}
+            P3.load_alpaca_env = lambda root=None: {"key_id": "x", "secret": "y", "base_url": P3.ALPACA_PAPER_HOST}
+            P3.AlpacaPaperClient = lambda *a, **k: broker
+            P3.check_market_session_guard = lambda **k: {"allowed": False, "status": "skipped_market_closed",
+                "session_open_ct": "08:30", "session_close_ct": "15:00", "is_early_close": False,
+                "reason": "synthetic after close"}
+            state_before = (run_dir / "state.json").read_text()
+            try:
+                rc = P3.run_cli(["--execute", "--as-of", "2026-12-30", "--root", str(root)])
+                names_exec = self._records(run_dir)
+                latest = json.loads((run_dir / "latest.json").read_text())
+                rc_dry = P3.run_cli(["--dry-run", "--as-of", "2026-12-30", "--root", str(root)])
+                names_after_dry = self._records(run_dir)
+            finally:
+                for k, v in saved.items():
+                    setattr(P3, k, v)
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(names_exec), 1)
+            self.assertIn("SKIPPED_MARKET_CLOSED", names_exec[0])
+            self.assertEqual(latest["status"], "SKIPPED_MARKET_CLOSED")
+            self.assertEqual(latest["orders_submitted"], 0)
+            self.assertEqual(names_after_dry, names_exec, "dry-run skip must not write records")
+            self.assertEqual((run_dir / "state.json").read_text(), state_before)
+            self.assertEqual(broker.writes, [])
+
+    def test_kill_block_writes_record_and_keeps_state(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, run_dir = self._root(td)
+            kill = root / "pod" / "runner_control" / "KILL"
+            kill.parent.mkdir(parents=True, exist_ok=True)
+            kill.write_text("{}", encoding="utf-8")
+            broker = ReconcileBroker([])
+            state = P3.load_state(run_dir)
+            before = (run_dir / "state.json").read_text()
+            ev = {"session_date": "2026-12-31", "planned_exits": [], "planned_entries": [],
+                  "sw60_paused_skips": [], "entry_skips": [], "sw60_table": [], "bar_summary": {}}
+            res = P3.execute_p3_session(broker, ev, state, run_dir, root=root, execute=True)
+            self.assertEqual(res["mode"], "execute_blocked_kill")
+            names = self._records(run_dir)
+            self.assertEqual(len(names), 1)
+            self.assertIn("SKIPPED_KILL", names[0])
+            self.assertEqual(json.loads((run_dir / "latest.json").read_text())["status"], "SKIPPED_KILL")
+            self.assertEqual((run_dir / "state.json").read_text(), before)
+            self.assertTrue(kill.exists())
+            self.assertEqual(broker.writes, [])
+
+    def test_reconcile_failure_on_execute_writes_record(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, run_dir = self._root(td)
+            broker = ReconcileBroker([], fail=True)
+            broker.get_calendar_entries = lambda s, e: [{"date": "2026-12-31"}]
+            broker.get_clock = lambda: {"is_open": True}
+            broker.get_snapshots = lambda syms, feed="iex": {}
+            broker.get_daily_bars = lambda sym, start, end, feed="iex": []
+            import pandas as pd
+            saved = {k: getattr(P3, k) for k in ("load_alpaca_env", "AlpacaPaperClient", "check_market_session_guard", "prepare_bars_df")}
+            P3.load_alpaca_env = lambda root=None: {"key_id": "x", "secret": "y", "base_url": P3.ALPACA_PAPER_HOST}
+            P3.AlpacaPaperClient = lambda *a, **k: broker
+            P3.check_market_session_guard = lambda **k: {"allowed": True, "status": "ok", "session_open_ct": None,
+                                                         "session_close_ct": None, "is_early_close": False, "reason": "t"}
+            P3.prepare_bars_df = lambda *a, **k: pd.DataFrame()
+            before = (run_dir / "state.json").read_text()
+            try:
+                rc = P3.run_cli(["--execute", "--as-of", "2026-12-31", "--root", str(root)])
+            finally:
+                for k, v in saved.items():
+                    setattr(P3, k, v)
+            self.assertEqual(rc, 2)
+            names = self._records(run_dir)
+            self.assertEqual(len(names), 1)
+            self.assertIn("RECONCILE_FAILED", names[0])
+            self.assertEqual(json.loads((run_dir / "latest.json").read_text())["status"], "RECONCILE_FAILED")
+            self.assertEqual((run_dir / "state.json").read_text(), before)
+            self.assertEqual(broker.writes, [])
+
+    def test_unexpected_error_on_execute_writes_error_record(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, run_dir = self._root(td)
+            saved = P3.run_cli
+            def boom(argv=None):
+                raise RuntimeError("synthetic crash")
+            P3.run_cli = boom
+            try:
+                with self.assertRaises(RuntimeError):
+                    P3.main(["--execute", "--as-of", "2026-12-31", "--root", str(root)])
+            finally:
+                P3.run_cli = saved
+            names = self._records(run_dir)
+            self.assertEqual(len(names), 1)
+            self.assertIn("_ERROR_", names[0])
+            self.assertEqual(json.loads((run_dir / "latest.json").read_text())["status"], "ERROR")
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
